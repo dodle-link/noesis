@@ -1,0 +1,137 @@
+# Copyright (c) Napol Thanarangkaun
+# Licensed under the MIT License - See LICENSE file for details
+
+try:
+    from .model_utils import now
+except ImportError:  # run as a script from core/model
+    from model_utils import now
+
+
+PIXEL_INPUT_SIZE = 8
+PIXEL_OUTPUT_SIZE = 2
+ACTION_LABELS = ("rest", "explore", "learn", "observe")
+
+# Input-vector layout for action-state-text-v1 and action-context-v2 networks.
+FEATURE_TEXT_LENGTH = 4
+FEATURE_IS_USER_INPUT = 5
+FEATURE_MEMORY_FILL = 6
+FEATURE_TEXT_HASH_START = 7
+FEATURE_TEXT_HASH_END_CONTEXTUAL = 9
+FEATURE_GOAL_GAP_START = 9
+FEATURE_RECALLED_ACTION_START = 12
+
+# Pixel network layout, mirrored by pixel_model.mjs.
+PIXEL_FEATURES = (
+    "x", "y", "velocityX", "velocityY", "pointerDx", "pointerDy", "hasPointer", "excitement",
+)
+
+
+def create_initial_self_model():
+    return {
+        "actions": {},
+        "predictionCount": 0,
+        "meanAbsoluteError": 0.0,
+        "lastPrediction": None,
+        "lastOutcome": None,
+        "lastError": 0.0,
+    }
+
+
+def create_initial_bio_signals():
+    return {"novelty": 0.0, "stress": 0.1, "recovery": 0.5, "arousal": 0.05}
+
+
+def create_initial_workspace():
+    return {
+        "version": 2,
+        "cycle": 0,
+        "focus": "idle",
+        "externalInput": None,
+        "internalState": {},
+        "presentSelf": None,
+        "providerAnalysis": None,
+        "goal": None,
+        "intention": None,
+        "prediction": None,
+        "outcome": None,
+        "predictionError": 0.0,
+        "memories": [],
+        "broadcast": {},
+    }
+
+
+def create_initial_state():
+    timestamp = now()
+    return {
+        "energy": 72,
+        "curiosity": 50,
+        "confidence": 50,
+        "stability": 80,
+        "cycle": 0,
+        "lastAction": None,
+        "lastReward": 0,
+        "bioSignals": create_initial_bio_signals(),
+        "selfModel": create_initial_self_model(),
+        "workspace": create_initial_workspace(),
+        "createdAt": timestamp,
+        "updatedAt": timestamp,
+    }
+
+
+def create_initial_goals():
+    return [
+        {"id": "survive", "priority": 100, "target": {"energyMin": 20}},
+        {"id": "explore", "priority": 50, "target": {"curiosityMin": 60}},
+        {"id": "learn", "priority": 40, "target": {"confidenceMin": 50}},
+    ]
+
+
+def create_initial_rules():
+    return [
+        {
+            "id": "rest-low-energy",
+            "condition": {"type": "less-than", "variable": "energy", "value": 20},
+            "action": {"type": "rest"},
+            "priority": 100,
+            "enabled": True,
+            "safety": True,
+            "success": 0,
+            "failure": 0,
+        },
+        {
+            "id": "explore-high-curiosity",
+            "condition": {"type": "greater-than", "variable": "curiosity", "value": 70},
+            "action": {"type": "explore"},
+            "priority": 60,
+            "enabled": True,
+            "success": 0,
+            "failure": 0,
+        },
+        {
+            "id": "observe-default",
+            "condition": {"type": "always"},
+            "action": {"type": "observe"},
+            "priority": 10,
+            "enabled": True,
+            "success": 0,
+            "failure": 0,
+        },
+    ]
+
+
+def create_initial_behavior():
+    return [
+        ["READ", "energy"],
+        ["LESS_THAN", 20],
+        ["IF"],
+        ["ACTION", "rest"],
+        ["ELSE"],
+        ["READ", "curiosity"],
+        ["GREATER_THAN", 70],
+        ["IF"],
+        ["ACTION", "explore"],
+        ["ELSE"],
+        ["ACTION", "observe"],
+        ["END"],
+        ["END"],
+    ]

@@ -14,7 +14,7 @@ The command replaces `noe-action-model.dodl` and `noe-action-model.F32.gguf`. It
 
 It prints overall and per-action accuracy on a separate 100-scenario held-out set. To see per-action support, inspect `evaluate_action_model(model)["held_out"]["per_action_support"]`.
 
-Use `--samples`, `--epochs`, and `--patience` to adjust training, `--output` to choose a DODL path, and `--seed` to make a run repeatable. The GGUF file uses the same path and base name. Load the trained DODL file to use its policy; rules or eligible goals can still take priority.
+Use `--samples`, `--epochs`, and `--patience` to adjust training, `--output` to choose a DODL path, and `--seed` to make a run repeatable. The GGUF file uses the same path and base name. For `--train-actions`, `--batch-size` and `--optimizer adam` switch from single-sample SGD to mini-batch updates with Adam (for example `--batch-size 16 --optimizer adam`). The end-of-run summary prints held-out accuracy next to the rule baseline's accuracy; a policy that does not beat that baseline adds nothing over the rules. Load the trained DODL file to use its policy; rules or eligible goals can still take priority.
 
 Evaluation reports both a majority-class baseline and `rule_baseline_accuracy`. The generated labels are defined by the same threshold policy used by the rule baseline, so a perfect rule-baseline score is expected; compare against real task scenarios before preferring the neural policy. This command imitates the rules and cannot outperform them; use demonstrations or recorded outcomes (below) to learn anything the rules do not already encode.
 

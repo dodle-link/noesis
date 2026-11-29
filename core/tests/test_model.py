@@ -215,6 +215,74 @@ class ModelFileTests(unittest.TestCase):
         self.assertGreater(after[1], max(before, 0.9))
         self.assertAlmostEqual(sum(after), 1.0)
 
+    def test_learn_batch_of_one_matches_learn_and_averages_larger_batches(self):
+        one = self.model_module.array("f", [1])
+        zero = self.model_module.array("f", [0])
+        single = self._single_unit_network()
+        batched = self._single_unit_network()
+        single.learn(one, zero, 0.1, weight_decay=1.0, grad_clip=0.5)
+        batched.learn_batch([(one, zero)], 0.1, weight_decay=1.0, grad_clip=0.5)
+        for key in ("weights1", "bias1", "weights2", "bias2"):
+            self.assertAlmostEqual(getattr(single, key)[0], getattr(batched, key)[0], places=6)
+        averaged = self._single_unit_network()
+        averaged.learn_batch([(one, zero), (one, zero)], 0.1)
+        reference = self._single_unit_network()
+        reference.learn(one, zero, 0.1)
+        self.assertAlmostEqual(averaged.weights2[0], reference.weights2[0], places=6)
+        with self.assertRaisesRegex(ValueError, "empty"):
+            averaged.learn_batch([], 0.1)
+
+    def test_adam_batches_move_probability_toward_target(self):
+        import model_network
+
+        network = self.model_module.TinyNetwork(
+            self.model_module.Random(3), input_size=2, hidden_size=4, output_size=3
+        )
+        optimizer = model_network.Adam(network)
+        inputs = self.model_module.array("f", [1, 0.5])
+        target = self.model_module.array("f", [0, 1, 0])
+        before = network.probabilities(inputs)[1]
+        for _ in range(50):
+            network.learn_batch([(inputs, target)] * 4, 0.02, loss="cross_entropy", optimizer=optimizer)
+        self.assertGreater(network.probabilities(inputs)[1], max(before, 0.9))
+
+    def test_adam_mini_batch_training_generalizes_to_held_out_scenarios(self):
+        with tempfile.TemporaryDirectory(prefix="action-adam-tests-") as directory:
+            model = self.model_module.train_action_model(
+                os.path.join(directory, "model.dodl"), sample_count=600, epochs=8, seed=5,
+                batch_size=16, optimizer="adam",
+            )
+            for arguments in ({"batch_size": 0}, {"optimizer": "rmsprop"}):
+                with self.assertRaises(ValueError):
+                    self.model_module.train_action_model(os.path.join(directory, "bad.dodl"), **arguments)
+        self.assertGreaterEqual(self.model_module.evaluate_action_model(model)["held_out"]["accuracy"], 0.85)
+
+    def test_checked_in_models_load_and_run(self):
+        model_directory = os.path.dirname(self.model_module.__file__)
+        for name in ("noe-model", "noe-action-model", "noe-pixel-model"):
+            model = self.model_module.load_model_file(os.path.join(model_directory, f"{name}.dodl"))
+            self.model_module.validate_model(model)
+            network = self.model_module._network_from_model(model)
+            output = network.forward(self.model_module.array("f", [0.5] * network.input_size))["output"]
+            self.assertTrue(all(math.isfinite(value) for value in output), name)
+            with open(os.path.join(model_directory, f"{name}.F32.gguf"), "rb") as gguf_file:
+                self.assertEqual(gguf_file.read(4), b"GGUF", name)
+
+    def test_models_with_unknown_versions_are_rejected(self):
+        data = bytearray(self.model_module.serialize_model(self.model_module.create_model()))
+        struct.pack_into("<H", data, 4, self.model_module.CONFIG["VERSION"] + 1)
+        with self.assertRaisesRegex(ValueError, "version"):
+            self.model_module.deserialize_model(bytes(data))
+
+    def test_module_runs_as_package(self):
+        core_directory = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        result = subprocess.run(
+            [sys.executable, "-m", "model.me", "--help"], cwd=core_directory,
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("--optimizer", result.stdout)
+
     def test_initial_weights_scale_with_layer_fan_in(self):
         network = self.model_module.TinyNetwork(self.model_module.Random(5))
         limit = math.sqrt(6 / network.input_size)
@@ -491,9 +559,8 @@ class ModelFileTests(unittest.TestCase):
             with open(gguf_path, "wb") as model_file:
                 model_file.write(b"previous gguf")
 
-            with patch.object(
-                self.model_module,
-                "serialize_gguf_model",
+            with patch(
+                "model_training.serialize_gguf_model",
                 side_effect=ValueError("invalid gguf model"),
             ):
                 with self.assertRaisesRegex(ValueError, "invalid gguf model"):
