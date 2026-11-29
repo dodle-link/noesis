@@ -28,9 +28,7 @@ def _validate_json_value(value, max_depth=64):
             pending.extend((item, depth + 1) for item in current.values())
         elif isinstance(current, list):
             pending.extend((item, depth + 1) for item in current)
-        elif current is None or isinstance(current, (str, bool, int)):
-            continue
-        elif isinstance(current, float) and math.isfinite(current):
+        elif current is None or isinstance(current, (str, bool, int)) or isinstance(current, float) and math.isfinite(current):
             continue
         else:
             raise ValueError("Value must contain finite JSON values.")
@@ -124,9 +122,9 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
             port = {"http": 80, "https": 443}.get(parsed_url.scheme.lower())
         return parsed_url.scheme.lower(), (parsed_url.hostname or "").lower(), port
 
-    def redirect_request(self, request, file_pointer, code, message, headers, new_url):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
         try:
-            parsed_url = urllib.parse.urlsplit(new_url)
+            parsed_url = urllib.parse.urlsplit(newurl)
             origin = self._origin(parsed_url)
         except ValueError:
             return None
@@ -134,12 +132,10 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
             origin != self.origin
             or parsed_url.username is not None
             or parsed_url.password is not None
-            or "#" in new_url
+            or "#" in newurl
         ):
             return None
-        return super().redirect_request(
-            request, file_pointer, code, message, headers, new_url
-        )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 class LLMProviderError(RuntimeError):
@@ -173,7 +169,7 @@ class BiocomputationProvider:
         try:
             parsed_endpoint = urllib.parse.urlsplit(self.endpoint)
             hostname = parsed_endpoint.hostname
-            parsed_endpoint.port
+            _ = parsed_endpoint.port
         except ValueError as error:
             raise ValueError("Biocomputation endpoint is malformed.") from error
         local_hosts = {"localhost", "127.0.0.1", "::1"}
@@ -218,7 +214,7 @@ class BiocomputationProvider:
             try:
                 parsed_jobs = urllib.parse.urlsplit(self.jobs_endpoint)
                 jobs_origin = _SameOriginRedirectHandler._origin(parsed_jobs)
-                parsed_jobs.port
+                _ = parsed_jobs.port
             except (AttributeError, ValueError) as error:
                 raise ValueError("Biocomputation jobs endpoint is malformed.") from error
             if (
@@ -556,6 +552,7 @@ class LLMProvider:
             headers={"Content-Type": "application/json", **headers},
             method="POST",
         )
+        response_data = b""
         for attempt in range(self.max_retries + 1):
             try:
                 with urllib.request.urlopen(request, timeout=self.timeout) as response:

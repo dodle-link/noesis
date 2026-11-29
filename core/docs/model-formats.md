@@ -20,7 +20,7 @@ The files are binary, not text or JSON. The serializer and loader support files 
 
 ## Merge models
 
-`merge_models(model_a, model_b, alpha=0.5)` blends network weights. Model B supplies the output architecture. For overlapping dimensions, an `alpha` of `0` uses model A's weights and `1` uses model B's; dimensions present only in model B use model B's weights at any `alpha`. The result keeps model A's state, rules, memory, behavior, and goals. Its action policy is marked as trained only if both input policies are trained, and trained policies must have matching feature schemas. Merging weights does not merge the other parts of the models, and averaging independently trained networks may reduce their quality.
+`merge_models(model_a, model_b, alpha=0.5)` blends network weights. Model B supplies the output architecture. For overlapping dimensions, an `alpha` of `0` uses model A's weights and `1` uses model B's; dimensions present only in model B use model B's weights at any `alpha`. The result keeps model A's state, rules, memory, behavior, and goals. Its action policy is marked as trained only if both input policies are trained, and trained policies must have matching feature schemas. Merging weights does not merge the other parts of the models, and averaging independently trained networks may reduce their quality. When the shapes differ, only the overlapping top-left block of model A's weights is blended; the rest comes from model B.
 
 You can pass DODL models or supported model paths. ONNX loading requires `pip install onnx` and supports a `Gemm -> Relu -> Gemm` network with weights and biases stored as initializers.
 

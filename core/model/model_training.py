@@ -1,46 +1,25 @@
 # Copyright (c) Napol Thanarangkaun
 # Licensed under the MIT License - See LICENSE file for details
 
-from array import array
 import copy
 import json
 import math
 import os
+from array import array
+from typing import Any, cast
 
-try:
-    from .model_config import CONFIG
-    from .model_engine import (
-        AIEngine,
-        _write_model_artifacts,
-        create_model,
-        load_model_file,
-    )
-    from .model_formats import serialize_gguf_model, serialize_model, validate_model
-    from .model_network import Adam, TinyNetwork, softmax
-    from .model_state import (
-        ACTION_LABELS,
-        FEATURE_TEXT_LENGTH,
-        PIXEL_INPUT_SIZE,
-        PIXEL_OUTPUT_SIZE,
-    )
-    from .model_utils import Random, clamp, now, random_int
-except ImportError:  # run as a script from core/model
-    from model_config import CONFIG
-    from model_engine import (
-        AIEngine,
-        _write_model_artifacts,
-        create_model,
-        load_model_file,
-    )
-    from model_formats import serialize_gguf_model, serialize_model, validate_model
-    from model_network import Adam, TinyNetwork, softmax
-    from model_state import (
-        ACTION_LABELS,
-        FEATURE_TEXT_LENGTH,
-        PIXEL_INPUT_SIZE,
-        PIXEL_OUTPUT_SIZE,
-    )
-    from model_utils import Random, clamp, now, random_int
+from .model_config import CONFIG
+from .model_engine import AIEngine
+from .model_formats import serialize_gguf_model, serialize_model, validate_model
+from .model_io import _write_model_artifacts, create_model, load_model_file
+from .model_network import Adam, TinyNetwork, softmax
+from .model_state import (
+    ACTION_LABELS,
+    FEATURE_TEXT_LENGTH,
+    PIXEL_INPUT_SIZE,
+    PIXEL_OUTPUT_SIZE,
+)
+from .model_utils import Random, clamp, now, random_int
 
 
 def _pixel_training_example(random):
@@ -274,7 +253,7 @@ def train_action_model(
                 batch.append((inputs, targets))
             if batch_size == 1 and adam is None:
                 network.learn(
-                    *batch[0], learning_rate,
+                    batch[0][0], batch[0][1], learning_rate,
                     loss="cross_entropy", weight_decay=ACTION_WEIGHT_DECAY, grad_clip=ACTION_GRAD_CLIP,
                 )
             else:
@@ -298,7 +277,7 @@ def train_action_model(
             if stale_epochs >= patience:
                 break
 
-    for key, values in best_weights.items():
+    for key, values in (best_weights or {}).items():
         setattr(network, key, values)
 
     model["randomSeed"] = random.seed
@@ -371,7 +350,7 @@ def train_pixel_model(
             if stale_epochs >= patience:
                 break
 
-    for key, values in best_weights.items():
+    for key, values in (best_weights or {}).items():
         setattr(network, key, values)
 
     model["randomSeed"] = random.seed
@@ -419,8 +398,9 @@ def train_action_model_from_outcomes(
         return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
     metrics = ("energy", "curiosity", "confidence")
-    usable = [
-        episode for episode in (model["memory"] if episodes is None else episodes)
+    candidates: list[Any] = model["memory"] if episodes is None else episodes
+    usable: list[Any] = [
+        episode for episode in candidates
         if isinstance(episode, dict) and episode.get("action") in ACTION_LABELS
         and finite_number(episode.get("reward")) and isinstance(episode.get("previousState"), dict)
         and all(finite_number(episode["previousState"].get(key)) for key in metrics)
@@ -435,7 +415,7 @@ def train_action_model_from_outcomes(
     engine = AIEngine(feature_model)
     examples = []
     for episode in usable:
-        engine.state.update({key: episode["previousState"][key] for key in metrics})
+        engine.state.update(cast(Any, {key: episode["previousState"][key] for key in metrics}))
         examples.append((engine.encode_input(episode.get("input")), episode["action"], episode["reward"]))
     mean_reward = sum(reward for _, _, reward in examples) / len(examples)
 
@@ -674,6 +654,8 @@ def train_action_model_from_episodes(path, training_episodes, validation_episode
             raise ValueError("Scenarios must contain finite JSON values.") from error
 
     class DemonstrationEngine(AIEngine):
+        demonstrated_action = None
+
         def decide(self, perception, workspace=None):
             rule = self.rules.select(self.state)
             if rule and (rule.get("safety", False) or rule["action"]["type"] != "observe"):
@@ -704,7 +686,7 @@ def train_action_model_from_episodes(path, training_episodes, validation_episode
                 model["goals"] = copy.deepcopy(episode["goals"])
             engine = DemonstrationEngine(model)
             engine.state.update(episode.get("initial_state", {}))
-            def validate_trajectory():
+            def validate_trajectory(episode=episode, engine=engine):
                 for key, bounds in (episode.get("trajectory_objectives") or {}).items():
                     if ("min" in bounds and engine.state[key] < bounds["min"]) or ("max" in bounds and engine.state[key] > bounds["max"]):
                         raise ValueError("Demonstration does not satisfy its trajectory objectives.")
@@ -745,7 +727,7 @@ def train_action_model_from_episodes(path, training_episodes, validation_episode
             best_weights = {key: array("f", getattr(network, key)) for key in ("weights1", "bias1", "weights2", "bias2")}
     model = create_model()
     model["randomSeed"] = random.seed
-    model["network"].update(best_weights)
+    cast(Any, model["network"]).update(best_weights or {})
     model["network"]["policyTrained"] = True
     model["network"]["trainingMethod"] = "demonstrations-v1"
     model["network"]["featureSchema"] = "action-context-v2"

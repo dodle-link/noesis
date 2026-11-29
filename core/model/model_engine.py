@@ -1,355 +1,88 @@
 # Copyright (c) Napol Thanarangkaun
 # Licensed under the MIT License - See LICENSE file for details
 
-from array import array
 import copy
+import logging
 import math
-import os
-import secrets
-import tempfile
 import time
-from typing import Any
+from array import array
+from typing import Any, cast
 
-try:
-    from .model_config import CONFIG, MAGIC
-    from .model_formats import (
-        deserialize_model,
-        serialize_gguf_model,
-        serialize_model,
-        validate_model,
-    )
-    from .model_memory import MemoryStore
-    from .model_network import TinyNetwork
-    from .model_providers import (
-        BiocomputationProvider,
-        LLMProvider,
-        normalize_provider_response,
-    )
-    from .model_rules import BehaviorEngine, RuleEngine
-    from .model_state import (
-        ACTION_LABELS,
-        FEATURE_GOAL_GAP_START,
-        FEATURE_IS_USER_INPUT,
-        FEATURE_MEMORY_FILL,
-        FEATURE_RECALLED_ACTION_START,
-        FEATURE_TEXT_HASH_END_CONTEXTUAL,
-        FEATURE_TEXT_HASH_START,
-        FEATURE_TEXT_LENGTH,
-        create_initial_behavior,
-        create_initial_bio_signals,
-        create_initial_goals,
-        create_initial_rules,
-        create_initial_self_model,
-        create_initial_state,
-        create_initial_workspace,
-    )
-    from .model_utils import Random, clamp, now, random_int
-    from .model_types import EngineState, StepResult, Workspace
-except ImportError:  # run as a script from core/model
-    from model_config import CONFIG, MAGIC
-    from model_formats import (
-        deserialize_model,
-        serialize_gguf_model,
-        serialize_model,
-        validate_model,
-    )
-    from model_memory import MemoryStore
-    from model_network import TinyNetwork
-    from model_providers import (
-        BiocomputationProvider,
-        LLMProvider,
-        normalize_provider_response,
-    )
-    from model_rules import BehaviorEngine, RuleEngine
-    from model_state import (
-        ACTION_LABELS,
-        FEATURE_GOAL_GAP_START,
-        FEATURE_IS_USER_INPUT,
-        FEATURE_MEMORY_FILL,
-        FEATURE_RECALLED_ACTION_START,
-        FEATURE_TEXT_HASH_END_CONTEXTUAL,
-        FEATURE_TEXT_HASH_START,
-        FEATURE_TEXT_LENGTH,
-        create_initial_behavior,
-        create_initial_bio_signals,
-        create_initial_goals,
-        create_initial_rules,
-        create_initial_self_model,
-        create_initial_state,
-        create_initial_workspace,
-    )
-    from model_utils import Random, clamp, now, random_int
-    from model_types import EngineState, StepResult, Workspace
+from .model_config import CONFIG
+from .model_formats import deserialize_model, serialize_model, validate_model
+from .model_io import create_model
+from .model_memory import MemoryStore
+from .model_network import TinyNetwork
+from .model_providers import (
+    BiocomputationProvider,
+    LLMProvider,
+    normalize_provider_response,
+)
+from .model_rules import BehaviorEngine, RuleEngine
+from .model_state import (
+    ACTION_EFFECTS,
+    ACTION_LABELS,
+    DEFAULT_ACTION_EFFECT,
+    FEATURE_GOAL_GAP_START,
+    FEATURE_IS_USER_INPUT,
+    FEATURE_MEMORY_FILL,
+    FEATURE_RECALLED_ACTION_START,
+    FEATURE_TEXT_HASH_END_CONTEXTUAL,
+    FEATURE_TEXT_HASH_START,
+    FEATURE_TEXT_LENGTH,
+    create_initial_bio_signals,
+    create_initial_self_model,
+    create_initial_workspace,
+)
+from .model_types import EngineState, Goal, Model, StepResult, Workspace
+from .model_utils import Random, clamp, now
 
+logger = logging.getLogger(__name__)
 
-def create_model(seed=None):
-    random = Random(seed if seed is not None else random_int(1, 0xFFFFFFFF))
-    network = TinyNetwork(random)
-    timestamp = now()
-    return {
-        "version": CONFIG["VERSION"],
-        "id": list(secrets.token_bytes(16)),
-        "createdAt": timestamp,
-        "updatedAt": timestamp,
-        "randomSeed": random.seed,
-        "network": {
-            "inputSize": network.input_size,
-            "hiddenSize": network.hidden_size,
-            "outputSize": network.output_size,
-            "weights1": network.weights1,
-            "bias1": network.bias1,
-            "weights2": network.weights2,
-            "bias2": network.bias2,
-            "policyTrained": False,
-            "trainingMethod": "untrained",
-            "featureSchema": "action-state-text-v1",
-        },
-        "memory": [],
-        "rules": create_initial_rules(),
-        "behavior": create_initial_behavior(),
-        "state": create_initial_state(),
-        "goals": create_initial_goals(),
-    }
-
-
-def load_model_file(path: str | os.PathLike[str]) -> dict[str, Any]:
-    path = os.fspath(path)
-    with open(path, "rb") as model_file:
-        data = model_file.read()
-    if data.startswith(MAGIC):
-        return deserialize_model(data)
-    if os.path.splitext(path)[1].lower() != ".onnx":
-        raise ValueError("Unsupported model file format.")
-    try:
-        import onnx
-    except ImportError as error:
-        raise ValueError("Loading ONNX models requires the 'onnx' package.") from error
-
-    onnx_model = onnx.load(path)
-    nodes = list(onnx_model.graph.node)
-    if len(nodes) != 3 or [node.op_type for node in nodes] != ["Gemm", "Relu", "Gemm"]:
-        raise ValueError("ONNX models must contain a Gemm -> Relu -> Gemm network.")
-    first_gemm, relu, second_gemm = nodes
-    if (
-        first_gemm.output[0] != relu.input[0]
-        or relu.output[0] != second_gemm.input[0]
-        or len(first_gemm.input) < 2
-        or len(second_gemm.input) < 2
-    ):
-        raise ValueError("ONNX model layers are not connected as Gemm -> Relu -> Gemm.")
-
-    initializers = {
-        initializer.name: onnx.numpy_helper.to_array(initializer)
-        for initializer in onnx_model.graph.initializer
-    }
-
-    def get_gemm_parameters(node):
-        attributes = {attribute.name: attribute.i for attribute in node.attribute}
-        if attributes.get("transA", 0):
-            raise ValueError("ONNX Gemm layers with transA are not supported.")
-        try:
-            weights = initializers[node.input[1]]
-            weights = weights.tolist() if hasattr(weights, "tolist") else weights
-            if not weights or not isinstance(weights[0], (list, tuple)):
-                raise ValueError("ONNX Gemm weights must be two-dimensional.")
-            weights = [list(row) for row in weights]
-            if not attributes.get("transB", 0):
-                weights = [list(row) for row in zip(*weights)]
-            bias = initializers[node.input[2]] if len(node.input) > 2 else None
-        except KeyError as error:
-            raise ValueError("ONNX Gemm weights and biases must be initializers.") from error
-        if not weights or not weights[0] or any(len(row) != len(weights[0]) for row in weights):
-            raise ValueError("ONNX Gemm weights must be a non-empty rectangular matrix.")
-        if bias is None:
-            bias = [0.0] * len(weights)
-        else:
-            bias = bias.tolist() if hasattr(bias, "tolist") else list(bias)
-        if len(bias) != len(weights):
-            raise ValueError("ONNX Gemm bias dimensions do not match its weights.")
-        alpha = next((attribute.f for attribute in node.attribute if attribute.name == "alpha"), 1.0)
-        beta = next((attribute.f for attribute in node.attribute if attribute.name == "beta"), 1.0)
-        return (
-            [[value * alpha for value in row] for row in weights],
-            [value * beta for value in bias],
-        )
-
-    weights1, bias1 = get_gemm_parameters(first_gemm)
-    weights2, bias2 = get_gemm_parameters(second_gemm)
-    if len(weights2[0]) != len(weights1):
-        raise ValueError("ONNX Gemm layer dimensions do not match.")
-
-    model = create_model()
-    model["network"] = {
-        "inputSize": len(weights1[0]),
-        "hiddenSize": len(weights1),
-        "outputSize": len(weights2),
-        "weights1": array("f", (value for row in weights1 for value in row)),
-        "bias1": array("f", bias1),
-        "weights2": array("f", (value for row in weights2 for value in row)),
-        "bias2": array("f", bias2),
-    }
-    return model
-
-
-def merge_models(model_a, model_b, alpha=0.5):
-    if not isinstance(model_a, dict):
-        model_a = load_model_file(model_a)
-    if not isinstance(model_b, dict):
-        model_b = load_model_file(model_b)
-    validate_model(model_a)
-    validate_model(model_b)
-    if isinstance(alpha, bool) or not isinstance(alpha, (int, float)) or not math.isfinite(alpha):
-        raise ValueError("alpha must be a finite number between 0 and 1.")
-    if not 0 <= alpha <= 1:
-        raise ValueError("alpha must be between 0 and 1.")
-    if model_a["version"] != model_b["version"]:
-        raise ValueError("Models must have matching versions.")
-
-    network_a = model_a["network"]
-    network_b = model_b["network"]
-    if (network_a.get("policyTrained") and network_b.get("policyTrained")
-            and network_a.get("featureSchema", "unspecified") != network_b.get("featureSchema", "unspecified")):
-        raise ValueError("Trained policies must have matching feature schemas to merge.")
-    shape_keys = ("inputSize", "hiddenSize", "outputSize")
-    shape_a = tuple(network_a[key] for key in shape_keys)
-    shape_b = tuple(network_b[key] for key in shape_keys)
-
-    def expected_lengths(shape):
-        input_size, hidden_size, output_size = shape
-        if any(not isinstance(size, int) or size <= 0 for size in shape):
-            raise ValueError("Models have invalid network shapes.")
-        return {
-            "weights1": input_size * hidden_size,
-            "bias1": hidden_size,
-            "weights2": hidden_size * output_size,
-            "bias2": output_size,
-        }
-
-    lengths_a = expected_lengths(shape_a)
-    lengths_b = expected_lengths(shape_b)
-    for key in lengths_a:
-        if len(network_a[key]) != lengths_a[key] or len(network_b[key]) != lengths_b[key]:
-            raise ValueError(f"Models have invalid {key} array lengths.")
-
-    merged = copy.deepcopy(model_a)
-    merged["id"] = list(secrets.token_bytes(16))
-    merged["createdAt"] = now()
-    merged["updatedAt"] = merged["createdAt"]
-    for key, size in zip(shape_keys, shape_b):
-        merged["network"][key] = size
-
-    input_size, hidden_size, output_size = shape_b
-    adapted_a = {}
-    for key, rows_a, columns_a, rows_b, columns_b in (
-        ("weights1", shape_a[1], shape_a[0], hidden_size, input_size),
-        ("weights2", shape_a[2], shape_a[1], output_size, hidden_size),
-    ):
-        values = list(network_b[key])
-        source = network_a[key]
-        for row in range(min(rows_a, rows_b)):
-            for column in range(min(columns_a, columns_b)):
-                values[row * columns_b + column] = source[row * columns_a + column]
-        adapted_a[key] = values
-
-    for key, source_size, target_size in (
-        ("bias1", shape_a[1], hidden_size),
-        ("bias2", shape_a[2], output_size),
-    ):
-        values = list(network_b[key])
-        values[: min(source_size, target_size)] = network_a[key][: min(source_size, target_size)]
-        adapted_a[key] = values
-
-    for key, expected_length in lengths_b.items():
-        values_a = adapted_a[key]
-        values_b = network_b[key]
-        merged["network"][key] = array(
-            "f",
-            ((1 - alpha) * value_a + alpha * value_b for value_a, value_b in zip(values_a, values_b)),
-        )
-    merged["network"]["policyTrained"] = bool(
-        network_a.get("policyTrained", False)
-        and network_b.get("policyTrained", False)
-    )
-    merged["network"]["trainingMethod"] = "weight-merge-v1"
-    merged["network"]["featureSchema"] = (
-        network_a.get("featureSchema", "unspecified")
-        if network_a.get("featureSchema") == network_b.get("featureSchema")
-        else "unspecified"
-    )
-
-    return merged
-
-
-def _write_model_artifacts(artifacts):
-    staged = []
-    try:
-        for path, data in artifacts:
-            path = os.fsdecode(os.fspath(path))
-            directory = os.path.dirname(os.path.abspath(path))
-            prefix = f".{os.path.basename(path)}."
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=directory, prefix=prefix, suffix=".tmp", delete=False
-            ) as temporary_file:
-                staged.append((temporary_file.name, path))
-                temporary_file.write(data)
-        for temporary_path, path in staged:
-            os.replace(temporary_path, path)
-    finally:
-        for temporary_path, _ in staged:
-            try:
-                os.unlink(temporary_path)
-            except FileNotFoundError:
-                pass
-
-
-def create_model_file(path, seed=None):
-    model = create_model(seed)
-    _write_model_artifacts(((path, serialize_model(model)),))
-    return model
-
-
-def create_gguf_model_file(path, model):
-    _write_model_artifacts(((path, serialize_gguf_model(model)),))
+DECISION_SOURCES = ("safety_rule", "rule", "goal", "prediction", "policy", "behavior")
 
 
 class AIEngine:
-    def __init__(self, model=None, provider=None, *, event_callback=None):
+    def __init__(self, model: Model | dict[str, Any] | None = None, provider=None, *, event_callback=None):
         if event_callback is not None and not callable(event_callback):
             raise ValueError("event_callback must be callable.")
-        self.model = model if model is not None else create_model()
+        self.model: Model = cast(Model, model) if model is not None else create_model()
         validate_model(self.model)
         self.provider = provider
         self.event_callback = event_callback
         self.random = Random(self.model["randomSeed"])
         stored_network = self.model["network"]
-        self.network = TinyNetwork(self.random)
-        self.network.input_size = stored_network["inputSize"]
-        self.network.hidden_size = stored_network["hiddenSize"]
-        self.network.output_size = stored_network["outputSize"]
-        self.network.weights1 = stored_network["weights1"]
-        self.network.bias1 = stored_network["bias1"]
-        self.network.weights2 = stored_network["weights2"]
-        self.network.bias2 = stored_network["bias2"]
+        self.network = TinyNetwork.from_arrays(
+            stored_network["inputSize"],
+            stored_network["hiddenSize"],
+            stored_network["outputSize"],
+            stored_network["weights1"],
+            stored_network["bias1"],
+            stored_network["weights2"],
+            stored_network["bias2"],
+        )
         self.policy_trained = bool(stored_network.get("policyTrained", False))
         self.memory = MemoryStore(self.model["memory"])
         self.rules = RuleEngine(self.model["rules"])
         self.behavior = BehaviorEngine(self.model["behavior"])
-        self.state = self.model["state"]
-        bio_signals = self.state.setdefault("bioSignals", create_initial_bio_signals())
+        self.state: EngineState = self.model["state"]
+        # Older saved states may lack newer fields, so defaults are filled through an untyped view.
+        loose_state = cast(dict[str, Any], self.state)
+        bio_signals = loose_state.setdefault("bioSignals", create_initial_bio_signals())
         for key, value in create_initial_bio_signals().items():
             bio_signals.setdefault(key, value)
-        self_model = self.state.setdefault("selfModel", create_initial_self_model())
+        self_model = loose_state.setdefault("selfModel", create_initial_self_model())
         for key, value in create_initial_self_model().items():
             self_model.setdefault(key, value)
-        self.workspace = self.state.setdefault("workspace", create_initial_workspace())
-        self.goals = self.model["goals"]
+        self.workspace: Workspace = loose_state.setdefault("workspace", create_initial_workspace())
+        self.goals: list[Goal] = self.model["goals"]
 
     def _emit_event(self, event):
         if self.event_callback is not None:
             try:
                 self.event_callback(event)
             except Exception:
-                pass
+                logger.debug("event_callback raised; ignoring.", exc_info=True)
 
     def encode_input(self, input_value, workspace=None):
         vector = array("f", [0]) * self.network.input_size
@@ -388,7 +121,7 @@ class AIEngine:
                 vector[FEATURE_IS_USER_INPUT] = 1
         if len(vector) > FEATURE_MEMORY_FILL:
             vector[FEATURE_MEMORY_FILL] = min(len(self.memory.items) / CONFIG["MEMORY_LIMIT"], 1)
-        if contextual:
+        if contextual and workspace is not None:
             goal = next((goal for goal in self.goals if goal.get("id") == workspace.get("goal")), None)
             if goal:
                 for index, key in enumerate(("energy", "curiosity", "confidence"), FEATURE_GOAL_GAP_START):
@@ -402,7 +135,9 @@ class AIEngine:
         return vector
 
     def observe(self, input_value):
-        return {"input": copy.deepcopy(input_value), "timestamp": now(), "state": copy.deepcopy(self.state)}
+        # The previous workspace is superseded by this cycle, so it is left out of the snapshot.
+        state = {key: copy.deepcopy(value) for key, value in self.state.items() if key != "workspace"}
+        return {"input": copy.deepcopy(input_value), "timestamp": now(), "state": state}
 
     def interpret(self, perception, input_vector=None):
         if input_vector is None:
@@ -433,21 +168,14 @@ class AIEngine:
 
     def apply_action_to_bio_signals(self, action):
         signals = self.state["bioSignals"]
-        if action["type"] == "rest":
-            changes = {"stress": -0.15, "recovery": 0.2, "novelty": -0.1}
-        elif action["type"] == "explore":
-            changes = {"stress": 0.1, "recovery": -0.1, "novelty": 0.15}
-        elif action["type"] == "learn":
-            changes = {"stress": 0.03, "recovery": -0.05, "novelty": -0.05}
-        else:
-            changes = {"stress": 0, "recovery": 0, "novelty": -0.02}
+        changes = ACTION_EFFECTS.get(action["type"], DEFAULT_ACTION_EFFECT)["bio"]
         for key, change in changes.items():
             signals[key] = clamp(signals[key] + change, 0, 1)
         signals["arousal"] = clamp(
             signals["novelty"] * 0.6 + signals["stress"] * 0.4, 0, 1
         )
 
-    def open_workspace(self, perception, persist=True):
+    def open_workspace(self, perception, persist=True) -> Workspace:
         input_value = perception["input"]
         focus = input_value.get("type", "input") if isinstance(input_value, dict) else "input"
         salient_goal = None
@@ -466,7 +194,7 @@ class AIEngine:
             if score > highest_score:
                 highest_score = score
                 salient_goal = goal.get("id")
-        workspace = {
+        workspace: Workspace = {
             "version": 2,
             "cycle": self.state["cycle"] + 1,
             "focus": focus,
@@ -554,7 +282,7 @@ class AIEngine:
         outputs = self.network.forward(self.encode_input(perception["input"], self.workspace))["output"]
         return ACTION_LABELS[max(range(len(ACTION_LABELS)), key=lambda index: outputs[index])]
 
-    def predict_action(self, action, workspace=None):
+    def predict_action(self, action, workspace=None) -> dict[str, float]:
         action_model = self.state["selfModel"]["actions"].get(action["type"], {})
         mean_delta = action_model.get("meanDelta", {})
         metrics = ("energy", "curiosity", "confidence")
@@ -585,7 +313,7 @@ class AIEngine:
 
     def update_self_model(self, action, previous_state, prediction):
         metrics = ("energy", "curiosity", "confidence")
-        observed = {key: self.state[key] for key in metrics}
+        observed: dict[str, float] = {key: self.state[key] for key in metrics}
         error = sum(abs(prediction[key] - observed[key]) for key in metrics) / len(metrics)
         self_model = self.state["selfModel"]
         action_model = self_model["actions"].setdefault(
@@ -607,17 +335,8 @@ class AIEngine:
 
     def execute(self, action):
         action_type = action["type"]
-        if action_type == "rest":
-            self.state["energy"] = clamp(self.state["energy"] + 10, CONFIG["STATE_MIN"], CONFIG["STATE_MAX"])
-            self.state["curiosity"] = clamp(self.state["curiosity"] - 2, 0, 100)
-        elif action_type == "explore":
-            self.state["energy"] = clamp(self.state["energy"] - 8, CONFIG["STATE_MIN"], CONFIG["STATE_MAX"])
-            self.state["curiosity"] = clamp(self.state["curiosity"] - 10, 0, 100)
-        elif action_type == "learn":
-            self.state["energy"] = clamp(self.state["energy"] - 3, CONFIG["STATE_MIN"], CONFIG["STATE_MAX"])
-            self.state["confidence"] = clamp(self.state["confidence"] + 5, 0, 100)
-        else:
-            self.state["energy"] = clamp(self.state["energy"] - 1, CONFIG["STATE_MIN"], CONFIG["STATE_MAX"])
+        for key, change in ACTION_EFFECTS.get(action_type, DEFAULT_ACTION_EFFECT)["state"].items():
+            self.state[key] = clamp(self.state[key] + change, CONFIG["STATE_MIN"], CONFIG["STATE_MAX"])
         self.state["curiosity"] = clamp(self.state["curiosity"], 0, 100)
         return {"action": action_type, "success": True, "timestamp": now()}
 
@@ -627,11 +346,10 @@ class AIEngine:
             reward += 1
         if action["type"] == "rest" and self.state["energy"] > 50:
             reward -= 0.2
-        if action["type"] == "explore":
-            reward += 0.5
+        reward += ACTION_EFFECTS.get(action["type"], DEFAULT_ACTION_EFFECT)["reward"]
         return {"reward": reward, "perception": perception, "action": action, "result": result}
 
-    def learn(self, evaluation, input_vector=None):
+    def learn(self, evaluation):
         action = evaluation["action"]
         if action["ruleId"]:
             self.rules.reward(action["ruleId"], evaluation["reward"])
@@ -662,25 +380,8 @@ class AIEngine:
         self.state["curiosity"] += 1 if evaluation["reward"] > 0 else -1
         self.state["curiosity"] = clamp(self.state["curiosity"], 0, 100)
 
-    def step(
-        self,
-        input_value: Any,
-        provider_analysis: dict[str, Any] | None = None,
-        workspace: Workspace | None = None,
-    ) -> StepResult:
-        perception = self.observe(input_value)
-        self.sense_bio_signals(input_value)
-        if workspace is None:
-            workspace = self.open_workspace(perception)
-        else:
-            workspace = copy.deepcopy(workspace)
-            self.workspace = workspace
-            self.state["workspace"] = workspace
-        input_vector = self.encode_input(perception["input"], workspace)
-        interpretation = self.interpret(perception, input_vector)
-        workspace["providerAnalysis"] = copy.deepcopy(provider_analysis)
-        workspace["internalState"]["bioSignals"] = copy.deepcopy(self.state["bioSignals"])
-        workspace["presentSelf"] = {
+    def _present_self(self, perception):
+        return {
             "here": {"input": copy.deepcopy(perception["input"])},
             "now": {"timestamp": perception["timestamp"], "cycle": self.state["cycle"] + 1},
             "self": {
@@ -688,18 +389,9 @@ class AIEngine:
                 "bioSignals": copy.deepcopy(self.state["bioSignals"]),
             },
         }
-        action = self.decide(perception, workspace)
-        prediction = self.predict_action(action, workspace)
-        workspace["intention"] = action["type"]
-        workspace["prediction"] = prediction
-        result = self.execute(action)
-        self.apply_action_to_bio_signals(action)
-        evaluation = self.evaluate(perception, action, result)
-        self.update_state(evaluation)
-        prediction_result = self.update_self_model(action, perception["state"], prediction)
-        workspace["outcome"] = prediction_result["observed"]
-        workspace["predictionError"] = prediction_result["absoluteError"]
-        workspace["broadcast"] = {
+
+    def _broadcast(self, workspace):
+        return {
             "externalInput": workspace["externalInput"],
             "internalState": workspace["internalState"],
             "presentSelf": workspace["presentSelf"],
@@ -714,15 +406,56 @@ class AIEngine:
             "candidates": workspace.get("candidates", []),
             "bioSignals": copy.deepcopy(self.state["bioSignals"]),
         }
-        self.learn(evaluation, input_vector)
-        self.sync_model()
+
+    def _emit_decision(self, workspace, action, result):
+        source = workspace.get("decisionSource")
         self._emit_event({
             "event": "decision",
-            "source": workspace.get("decisionSource") if workspace.get("decisionSource") in ("safety_rule", "rule", "goal", "prediction", "policy", "behavior") else "unknown",
+            "source": source if source in DECISION_SOURCES else "unknown",
             "action": action["type"] if action["type"] in ACTION_LABELS else "other",
             "success": bool(result.get("success")),
         })
-        return copy.deepcopy({
+
+    def step(
+        self,
+        input_value: Any,
+        provider_analysis: dict[str, Any] | None = None,
+        workspace: Workspace | None = None,
+    ) -> StepResult:
+        # Perceive: snapshot the input, update bio signals, and open or adopt a workspace.
+        perception = self.observe(input_value)
+        self.sense_bio_signals(input_value)
+        if workspace is None:
+            workspace = self.open_workspace(perception)
+        else:
+            workspace = copy.deepcopy(workspace)
+            self.workspace = workspace
+            self.state["workspace"] = workspace
+        input_vector = self.encode_input(perception["input"], workspace)
+        interpretation = self.interpret(perception, input_vector)
+        workspace["providerAnalysis"] = copy.deepcopy(provider_analysis)
+        workspace["internalState"]["bioSignals"] = copy.deepcopy(self.state["bioSignals"])
+        workspace["presentSelf"] = self._present_self(perception)
+
+        # Decide and act.
+        action = self.decide(perception, workspace)
+        prediction = self.predict_action(action, workspace)
+        workspace["intention"] = action["type"]
+        workspace["prediction"] = prediction
+        result = self.execute(action)
+        self.apply_action_to_bio_signals(action)
+
+        # Evaluate, record the outcome, and learn.
+        evaluation = self.evaluate(perception, action, result)
+        self.update_state(evaluation)
+        prediction_result = self.update_self_model(action, perception["state"], prediction)
+        workspace["outcome"] = prediction_result["observed"]
+        workspace["predictionError"] = prediction_result["absoluteError"]
+        workspace["broadcast"] = self._broadcast(workspace)
+        self.learn(evaluation)
+        self.sync_model()
+        self._emit_decision(workspace, action, result)
+        return cast(StepResult, copy.deepcopy({
             "perception": perception,
             "interpretation": interpretation,
             "action": action,
@@ -731,7 +464,7 @@ class AIEngine:
             "result": result,
             "evaluation": evaluation,
             "state": self.state,
-        })
+        }))
 
     def respond(self, input_value, provider=None, *, context_filter=None):
         """Generate a provider reply, then run one local engine step."""

@@ -4,12 +4,17 @@ target-version = "py311"
 extend-exclude = ["tools", "system", "soul"]
 
 [tool.ruff.lint]
-select = ["E", "F"]
-ignore = ["E501"]
+select = ["E", "F", "I", "B", "UP", "SIM"]
+ignore = ["E501", "B905"]
 
 [tool.ruff.lint.per-file-ignores]
 # me.py re-exports the model API for callers and tests.
 "model/me.py" = ["F401", "F403", "F405"]
+
+[tool.pyright]
+include = ["model"]
+pythonVersion = "3.11"
+typeCheckingMode = "basic"
 
 [tool.coverage.run]
 source = ["model"]
@@ -18,3 +23,4 @@ branch = true
 [tool.coverage.report]
 show_missing = true
 skip_covered = true
+fail_under = 80

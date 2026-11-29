@@ -83,9 +83,10 @@ This replaces `noe-pixel-model.dodl` and `noe-pixel-model.F32.gguf`, but leaves 
 ## Files
 
 - `me.py`: command-line entry point and the public import surface that re-exports the modules below.
-- `model_engine.py`, `model_training.py`, and `model_state.py`: the `AIEngine` agent and model file helpers, training and evaluation functions, and initial state, goals, and rules.
+- `model_engine.py`, `model_training.py`, and `model_state.py`: the `AIEngine` agent, training and evaluation functions, and initial state, goals, rules, and per-action effects (`ACTION_EFFECTS`).
+- `model_io.py` and `model_merge.py`: model creation, DODL and ONNX loading, atomic artifact writes, and `merge_models`.
 - `model_network.py`, `model_memory.py`, `model_rules.py`, and `model_utils.py`: the network (SGD, mini-batch, and Adam updates), memory store, rule and behavior engines, and shared helpers.
-- `model_types.py`: `TypedDict` definitions for the engine state and `step()` result.
+- `model_types.py`: `TypedDict` definitions for the model, engine state, workspace, memory items, and `step()` result.
 - `model_config.py` and `model_formats.py`: model limits and file handling.
 - `model_providers.py`: language-model and biocomputation clients.
 - `index.html`, `me.js`, and `pixel_model.mjs`: the browser demo.
@@ -101,4 +102,4 @@ This replaces `noe-pixel-model.dodl` and `noe-pixel-model.F32.gguf`, but leaves 
 
 Noesis is released under the [MIT License](LICENSE). Some components include their own license files.
 
-When changing this component, update the documentation if behavior changes and run `python3 -m unittest discover -s ../tests` from `core/model`. CI also runs `ruff check` with `core/pyproject.toml`. The modules can be run as scripts from `core/model` or as a package from `core`, for example `python3 -m model.me --help`.
+When changing this component, update the documentation if behavior changes and run `python3 -m unittest discover -s tests -p 'test_model*.py'` from `core`. CI also runs `ruff check` and `pyright` with `core/pyproject.toml`. `model` is a package, so modules use relative imports; run it from `core` with `python3 -m model.me --help`. Running `python3 me.py` from `core/model` still works because `me.py` re-enters through the package.

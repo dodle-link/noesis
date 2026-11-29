@@ -1,17 +1,15 @@
 # Copyright (c) Napol Thanarangkaun
 # Licensed under the MIT License - See LICENSE file for details
 
+import collections
 import copy
 import functools
+import heapq
 import math
 import re
 
-try:
-    from .model_config import CONFIG
-    from .model_utils import clamp, now, uuid_bytes
-except ImportError:  # run as a script from core/model
-    from model_config import CONFIG
-    from model_utils import clamp, now, uuid_bytes
+from .model_config import CONFIG
+from .model_utils import clamp, now, uuid_bytes
 
 
 def _stem(token):
@@ -81,8 +79,11 @@ class MemoryStore:
             stored_text = stored_input.get("value") if isinstance(stored_input, dict) else None
             if isinstance(stored_text, str):
                 documents.append((index, item, _tokenize(stored_text)))
+        document_frequency = collections.Counter()
+        for _, _, document in documents:
+            document_frequency.update(tokens & document)
         weights = {
-            token: 1 + math.log((len(documents) + 1) / (1 + sum(token in document for _, _, document in documents)))
+            token: 1 + math.log((len(documents) + 1) / (1 + document_frequency[token]))
             for token in sorted(tokens)
         }
         total_weight = sum(weights.values())
@@ -94,11 +95,11 @@ class MemoryStore:
             relevance = min(overlap / (total_weight + len(stored_tokens - tokens)), 1.0)
             recency = (index + 1) / max(len(self.items), 1)
             matches.append((relevance, recency, item))
-        matches.sort(key=lambda match: (match[0], match[1]), reverse=True)
+        top_matches = heapq.nlargest(count, matches, key=lambda match: (match[0], match[1]))
         return [
             {"episode": copy.deepcopy(item), "relevance": relevance,
              "recency": recency, "uncertainty": 1 - relevance}
-            for relevance, recency, item in matches[:count]
+            for relevance, recency, item in top_matches
         ]
 
     def clear(self):

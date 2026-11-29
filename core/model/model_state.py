@@ -1,11 +1,8 @@
 # Copyright (c) Napol Thanarangkaun
 # Licensed under the MIT License - See LICENSE file for details
 
-try:
-    from .model_utils import now
-except ImportError:  # run as a script from core/model
-    from model_utils import now
-
+from .model_types import BioSignals, EngineState, Goal, Rule, SelfModel, Workspace
+from .model_utils import now
 
 PIXEL_INPUT_SIZE = 8
 PIXEL_OUTPUT_SIZE = 2
@@ -25,8 +22,32 @@ PIXEL_FEATURES = (
     "x", "y", "velocityX", "velocityY", "pointerDx", "pointerDy", "hasPointer", "excitement",
 )
 
+# Per-action deltas to state and bio signals, plus a reward bonus; other actions use DEFAULT_ACTION_EFFECT.
+ACTION_EFFECTS = {
+    "rest": {
+        "state": {"energy": 10, "curiosity": -2},
+        "bio": {"stress": -0.15, "recovery": 0.2, "novelty": -0.1},
+        "reward": 0,
+    },
+    "explore": {
+        "state": {"energy": -8, "curiosity": -10},
+        "bio": {"stress": 0.1, "recovery": -0.1, "novelty": 0.15},
+        "reward": 0.5,
+    },
+    "learn": {
+        "state": {"energy": -3, "confidence": 5},
+        "bio": {"stress": 0.03, "recovery": -0.05, "novelty": -0.05},
+        "reward": 0,
+    },
+}
+DEFAULT_ACTION_EFFECT = {
+    "state": {"energy": -1},
+    "bio": {"stress": 0, "recovery": 0, "novelty": -0.02},
+    "reward": 0,
+}
 
-def create_initial_self_model():
+
+def create_initial_self_model() -> SelfModel:
     return {
         "actions": {},
         "predictionCount": 0,
@@ -37,11 +58,11 @@ def create_initial_self_model():
     }
 
 
-def create_initial_bio_signals():
+def create_initial_bio_signals() -> BioSignals:
     return {"novelty": 0.0, "stress": 0.1, "recovery": 0.5, "arousal": 0.05}
 
 
-def create_initial_workspace():
+def create_initial_workspace() -> Workspace:
     return {
         "version": 2,
         "cycle": 0,
@@ -60,7 +81,7 @@ def create_initial_workspace():
     }
 
 
-def create_initial_state():
+def create_initial_state() -> EngineState:
     timestamp = now()
     return {
         "energy": 72,
@@ -78,7 +99,7 @@ def create_initial_state():
     }
 
 
-def create_initial_goals():
+def create_initial_goals() -> list[Goal]:
     return [
         {"id": "survive", "priority": 100, "target": {"energyMin": 20}},
         {"id": "explore", "priority": 50, "target": {"curiosityMin": 60}},
@@ -86,7 +107,7 @@ def create_initial_goals():
     ]
 
 
-def create_initial_rules():
+def create_initial_rules() -> list[Rule]:
     return [
         {
             "id": "rest-low-energy",

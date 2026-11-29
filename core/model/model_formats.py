@@ -1,13 +1,11 @@
-from array import array
 import base64
 import json
 import math
 import struct
+from array import array
+from typing import Any
 
-if __package__:
-    from .model_config import CONFIG, HEADER_SIZE, MAGIC
-else:
-    from model_config import CONFIG, HEADER_SIZE, MAGIC
+from .model_config import CONFIG, HEADER_SIZE, MAGIC
 
 
 def encode_model_for_storage(buffer):
@@ -168,7 +166,7 @@ def validate_model(model):
     network = model.get("network")
     if not isinstance(network, dict):
         raise ValueError("Model network must be an object.")
-    shape = tuple(network.get(key) for key in ("inputSize", "hiddenSize", "outputSize"))
+    shape: tuple[Any, ...] = tuple(network.get(key) for key in ("inputSize", "hiddenSize", "outputSize"))
     if any(not isinstance(size, int) or isinstance(size, bool) or size <= 0 for size in shape):
         raise ValueError("Invalid network shape.")
     input_size, hidden_size, output_size = shape

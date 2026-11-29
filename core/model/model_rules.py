@@ -2,13 +2,10 @@
 # Licensed under the MIT License - See LICENSE file for details
 
 import math
+from typing import Any
 
-try:
-    from .model_config import CONFIG
-    from .model_utils import clamp
-except ImportError:  # run as a script from core/model
-    from model_config import CONFIG
-    from model_utils import clamp
+from .model_config import CONFIG
+from .model_utils import clamp
 
 
 def _js_number(value):
@@ -91,7 +88,7 @@ class BehaviorEngine:
             if not instruction:
                 continue
             op = instruction[0]
-            arg = instruction[1] if len(instruction) > 1 else None
+            arg: Any = instruction[1] if len(instruction) > 1 else None
             if op == "READ":
                 value_stack.append(state.get(arg))
             elif op == "LESS_THAN":
@@ -111,9 +108,8 @@ class BehaviorEngine:
                 for condition in conditions
             ):
                 action = arg
-            elif op == "END":
-                if conditions:
-                    conditions.pop()
+            elif op == "END" and conditions:
+                conditions.pop()
         return action
 
     def mutate(self, random):

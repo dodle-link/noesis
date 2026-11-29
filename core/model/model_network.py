@@ -1,15 +1,11 @@
 # Copyright (c) Napol Thanarangkaun
 # Licensed under the MIT License - See LICENSE file for details
 
-from array import array
 import math
+from array import array
 
-try:
-    from .model_config import CONFIG
-    from .model_utils import Random, clamp
-except ImportError:  # run as a script from core/model
-    from model_config import CONFIG
-    from model_utils import Random, clamp
+from .model_config import CONFIG
+from .model_utils import Random, clamp
 
 _numpy_module = None
 
@@ -19,7 +15,7 @@ def _numpy():
     global _numpy_module
     if _numpy_module is None:
         try:
-            import numpy
+            import numpy  # pyright: ignore[reportMissingImports]
         except ImportError:
             numpy = False
         _numpy_module = numpy
@@ -49,8 +45,14 @@ class Adam:
         self.steps += 1
         first_correction = 1 - self.beta1**self.steps
         second_correction = 1 - self.beta2**self.steps
+        np = _numpy()
         for position, (values, gradient) in enumerate(zip(parameters, gradients)):
             is_weight = position in (0, 2)
+            if np is not None and isinstance(gradient, np.ndarray):
+                self._update_vectorized(
+                    np, position, values, gradient, learning_rate, weight_decay, first_correction, second_correction
+                )
+                continue
             first = self.first_moments[position]
             second = self.second_moments[position]
             for index, step in enumerate(gradient):
@@ -65,8 +67,43 @@ class Adam:
                 )
                 values[index] = clamp(value, CONFIG["MIN_WEIGHT"], CONFIG["MAX_WEIGHT"]) if is_weight else value
 
+    def _update_vectorized(
+        self, np, position, values, gradient, learning_rate, weight_decay, first_correction, second_correction
+    ):
+        # Moments stay NumPy arrays once a network has taken a vectorized step.
+        for moments in (self.first_moments, self.second_moments):
+            if not isinstance(moments[position], np.ndarray):
+                moments[position] = np.asarray(moments[position], dtype=np.float64)
+        first = self.first_moments[position]
+        second = self.second_moments[position]
+        first *= self.beta1
+        first += (1 - self.beta1) * gradient
+        second *= self.beta2
+        second += (1 - self.beta2) * gradient * gradient
+        is_weight = position in (0, 2)
+        if weight_decay and is_weight:
+            values -= learning_rate * weight_decay * values
+        values += (
+            learning_rate * (first / first_correction) / (np.sqrt(second / second_correction) + self.epsilon)
+        ).astype(values.dtype)
+        if is_weight:
+            np.clip(values, CONFIG["MIN_WEIGHT"], CONFIG["MAX_WEIGHT"], out=values)
+
 
 class TinyNetwork:
+    @classmethod
+    def from_arrays(cls, input_size, hidden_size, output_size, weights1, bias1, weights2, bias2):
+        """Wrap existing parameter arrays without drawing any random numbers."""
+        network = cls.__new__(cls)
+        network.input_size = input_size
+        network.hidden_size = hidden_size
+        network.output_size = output_size
+        network.weights1 = weights1
+        network.bias1 = bias1
+        network.weights2 = weights2
+        network.bias2 = bias2
+        return network
+
     def __init__(self, random=None, *, input_size=None, hidden_size=None, output_size=None):
         self.input_size = input_size or CONFIG["INPUT_SIZE"]
         self.hidden_size = hidden_size or CONFIG["HIDDEN_SIZE"]
@@ -147,7 +184,7 @@ class TinyNetwork:
         return softmax(self.forward(input_vector)["output"])
 
     def _gradients(self, input_vector, target, loss, grad_clip):
-        """Ascent-direction gradients (same sign convention as learn) for weights1, bias1, weights2, bias2."""
+        """Ascent-direction gradients for weights1, bias1, weights2, bias2 of one example (pure Python)."""
         result = self.forward(input_vector)
         hidden = result["hidden"]
         output = result["output"]
@@ -168,14 +205,8 @@ class TinyNetwork:
         grad_weights1 = [error * value for error in hidden_errors for value in input_vector[: self.input_size]]
         return grad_weights1, hidden_errors, grad_weights2, output_errors
 
-    def learn_batch(
-        self, examples, learning_rate, *, loss="mse", weight_decay=0.0, grad_clip=None, optimizer=None
-    ):
-        """One update from the mean gradient of (input, target) pairs, using plain SGD or an Adam optimizer."""
-        if loss not in ("mse", "cross_entropy"):
-            raise ValueError("loss must be 'mse' or 'cross_entropy'.")
-        if not examples:
-            raise ValueError("examples must not be empty.")
+    def _mean_gradients(self, examples, loss, grad_clip):
+        """Mean gradients over a batch as flat lists, accumulated one example at a time."""
         totals = None
         for input_vector, target in examples:
             gradients = self._gradients(input_vector, target, loss, grad_clip)
@@ -185,13 +216,67 @@ class TinyNetwork:
                 for total, values in zip(totals, gradients):
                     for index, value in enumerate(values):
                         total[index] += value
+        if totals is None:
+            raise ValueError("examples must not be empty.")
         scale = 1 / len(examples)
-        gradients = [[value * scale for value in values] for values in totals]
-        parameters = (self.weights1, self.bias1, self.weights2, self.bias2)
+        return [[value * scale for value in values] for values in totals]
+
+    def _mean_gradients_numpy(self, views, examples, loss, grad_clip):
+        """Mean gradients over a batch as flat float32 arrays, using matrix products."""
+        np, weights1, bias1, weights2, bias2 = views
+        if any(len(input_vector) < self.input_size for input_vector, _ in examples):
+            raise ValueError("Input vector is shorter than the network input size.")
+        inputs = np.asarray([input_vector[: self.input_size] for input_vector, _ in examples], dtype=np.float32)
+        targets = np.asarray([target for _, target in examples], dtype=np.float32)
+        hidden = np.maximum(inputs @ weights1.T + bias1, 0)
+        predicted = hidden @ weights2.T + bias2
+        if loss == "cross_entropy":
+            exponentials = np.exp(predicted - predicted.max(axis=1, keepdims=True))
+            predicted = exponentials / exponentials.sum(axis=1, keepdims=True)
+        output_errors = targets - predicted
+        if grad_clip is not None:
+            output_errors = np.clip(output_errors, -grad_clip, grad_clip)
+        hidden_errors = (output_errors @ weights2) * (hidden > 0)
+        if grad_clip is not None:
+            hidden_errors = np.clip(hidden_errors, -grad_clip, grad_clip)
+        scale = np.float32(1 / len(examples))
+        return (
+            ((hidden_errors.T @ inputs) * scale).ravel(),
+            hidden_errors.sum(axis=0) * scale,
+            ((output_errors.T @ hidden) * scale).ravel(),
+            output_errors.sum(axis=0) * scale,
+        )
+
+    def learn_batch(
+        self, examples, learning_rate, *, loss="mse", weight_decay=0.0, grad_clip=None, optimizer=None
+    ):
+        """One update from the mean gradient of (input, target) pairs, using plain SGD or an Adam optimizer."""
+        if loss not in ("mse", "cross_entropy"):
+            raise ValueError("loss must be 'mse' or 'cross_entropy'.")
+        if not examples:
+            raise ValueError("examples must not be empty.")
+        views = self._numpy_views()
+        if views is not None:
+            gradients = self._mean_gradients_numpy(views, examples, loss, grad_clip)
+            parameters = (views[1].reshape(-1), views[2], views[3].reshape(-1), views[4])
+        else:
+            gradients = self._mean_gradients(examples, loss, grad_clip)
+            parameters = (self.weights1, self.bias1, self.weights2, self.bias2)
         if optimizer is not None:
             optimizer.update(parameters, gradients, learning_rate, weight_decay)
             return
         decay = learning_rate * weight_decay
+        if views is not None:
+            np = views[0]
+            for position, (values, gradient) in enumerate(zip(parameters, gradients)):
+                if position in (0, 2):
+                    if decay:
+                        values *= 1 - decay
+                    values += learning_rate * gradient
+                    np.clip(values, CONFIG["MIN_WEIGHT"], CONFIG["MAX_WEIGHT"], out=values)
+                else:
+                    values += learning_rate * gradient
+            return
         for position, (values, gradient) in enumerate(zip(parameters, gradients)):
             is_weight = position in (0, 2)
             for index, step in enumerate(gradient):
@@ -203,76 +288,7 @@ class TinyNetwork:
 
     def learn(self, input_vector, target, learning_rate, *, loss="mse", weight_decay=0.0, grad_clip=None):
         """One SGD step; loss is "mse" on raw outputs or "cross_entropy" on softmax(outputs)."""
-        if loss not in ("mse", "cross_entropy"):
-            raise ValueError("loss must be 'mse' or 'cross_entropy'.")
-        result = self.forward(input_vector)
-        hidden = result["hidden"]
-        output = result["output"]
-        predicted = softmax(output) if loss == "cross_entropy" else output
-        output_errors = [target[index] - predicted[index] for index in range(self.output_size)]
-        if grad_clip is not None:
-            output_errors = [clamp(error, -grad_clip, grad_clip) for error in output_errors]
-        decay = learning_rate * weight_decay
+        self.learn_batch(
+            [(input_vector, target)], learning_rate, loss=loss, weight_decay=weight_decay, grad_clip=grad_clip
+        )
 
-        views = self._numpy_views()
-        if views is not None:
-            np, weights1, bias1, weights2, bias2 = views
-            inputs = np.asarray(input_vector[: self.input_size], dtype=np.float32)
-            errors = np.asarray(output_errors, dtype=np.float32)
-            hidden_values = np.frombuffer(hidden, dtype=np.float32)
-            hidden_errors = (weights2.T @ errors) * (hidden_values > 0)
-            if grad_clip is not None:
-                hidden_errors = np.clip(hidden_errors, -grad_clip, grad_clip)
-            if decay:
-                weights1 *= 1 - decay
-                weights2 *= 1 - decay
-            weights2 += learning_rate * np.outer(errors, hidden_values)
-            weights1 += learning_rate * np.outer(hidden_errors, inputs)
-            np.clip(weights1, CONFIG["MIN_WEIGHT"], CONFIG["MAX_WEIGHT"], out=weights1)
-            np.clip(weights2, CONFIG["MIN_WEIGHT"], CONFIG["MAX_WEIGHT"], out=weights2)
-            bias2 += learning_rate * errors
-            bias1 += learning_rate * hidden_errors
-            return
-
-        hidden_errors = array("f", [0]) * self.hidden_size
-        for hidden_index in range(self.hidden_size):
-            if hidden[hidden_index] <= 0:
-                continue
-            for output_index in range(self.output_size):
-                hidden_errors[hidden_index] += (
-                    output_errors[output_index]
-                    * self.weights2[output_index * self.hidden_size + hidden_index]
-                )
-        if grad_clip is not None:
-            for hidden_index in range(self.hidden_size):
-                hidden_errors[hidden_index] = clamp(hidden_errors[hidden_index], -grad_clip, grad_clip)
-
-        for output_index in range(self.output_size):
-            output_error = output_errors[output_index]
-            start = output_index * self.hidden_size
-            for hidden_index in range(self.hidden_size):
-                index = start + hidden_index
-                weight = self.weights2[index]
-                if decay:
-                    weight -= decay * weight
-                self.weights2[index] = clamp(
-                    weight + learning_rate * output_error * hidden[hidden_index],
-                    CONFIG["MIN_WEIGHT"],
-                    CONFIG["MAX_WEIGHT"],
-                )
-            self.bias2[output_index] += learning_rate * output_error
-
-        for hidden_index in range(self.hidden_size):
-            error = hidden_errors[hidden_index]
-            start = hidden_index * self.input_size
-            for input_index in range(self.input_size):
-                index = start + input_index
-                weight = self.weights1[index]
-                if decay:
-                    weight -= decay * weight
-                self.weights1[index] = clamp(
-                    weight + learning_rate * error * input_vector[input_index],
-                    CONFIG["MIN_WEIGHT"],
-                    CONFIG["MAX_WEIGHT"],
-                )
-            self.bias1[hidden_index] += learning_rate * error

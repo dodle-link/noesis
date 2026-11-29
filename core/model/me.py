@@ -2,7 +2,6 @@
 # Copyright (c) Napol Thanarangkaun
 # Licensed under the MIT License - See LICENSE file for details
 
-from array import array
 import argparse
 import copy
 import json
@@ -11,100 +10,62 @@ import os
 import secrets
 import tempfile
 import time
+from array import array
 
-try:
-    from .model_config import CONFIG, HEADER_SIZE, MAGIC
-    from .model_formats import (
-        decode_model_from_storage,
-        deserialize_model,
-        encode_model_for_storage,
-        load_stored_model,
-        save_stored_model,
-        serialize_gguf_model,
-        serialize_model,
-        validate_model,
-    )
-    from .model_memory import MemoryStore, evaluate_memory_retrieval
-    from .model_network import TinyNetwork, softmax
-    from .model_providers import (
-        BiocomputationProvider,
-        BiocomputationProviderError,
-        LLMProvider,
-        LLMProviderError,
-        normalize_provider_response,
-    )
-    from .model_rules import BehaviorEngine, RuleEngine, _js_number
-    from .model_utils import Random, clamp, now, random_float, random_int, uuid_bytes
-except ImportError:  # run as a script from core/model
-    from model_config import CONFIG, HEADER_SIZE, MAGIC
-    from model_formats import (
-        decode_model_from_storage,
-        deserialize_model,
-        encode_model_for_storage,
-        load_stored_model,
-        save_stored_model,
-        serialize_gguf_model,
-        serialize_model,
-        validate_model,
-    )
-    from model_memory import MemoryStore, evaluate_memory_retrieval
-    from model_network import TinyNetwork, softmax
-    from model_providers import (
-        BiocomputationProvider,
-        BiocomputationProviderError,
-        LLMProvider,
-        LLMProviderError,
-        normalize_provider_response,
-    )
-    from model_rules import BehaviorEngine, RuleEngine, _js_number
-    from model_utils import Random, clamp, now, random_float, random_int, uuid_bytes
+if not __package__:
+    # `python me.py` re-enters as `model.me` so the package's relative imports resolve.
+    import runpy
+    import sys
+
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    runpy.run_module("model.me", run_name="__main__", alter_sys=True)
+    raise SystemExit
+
+from .model_config import CONFIG, HEADER_SIZE, MAGIC
 
 # Re-exports keep the historical `me` import surface stable after the module split.
-try:
-    from .model_engine import (  # noqa: F401
-        AIEngine,
-        _write_model_artifacts,
-        create_gguf_model_file,
-        create_model,
-        create_model_file,
-        load_model_file,
-        merge_models,
-    )
-    from .model_state import *  # noqa: F401,F403
-    from .model_training import *  # noqa: F401,F403
-    from .model_training import (  # noqa: F401
-        _action_policy_example,
-        _action_policy_held_out_examples,
-        _action_policy_metrics,
-        _action_policy_target,
-        _action_policy_validation_examples,
-        _network_from_model,
-        _pixel_training_example,
-        _pixel_validation_metrics,
-    )
-except ImportError:  # run as a script from core/model
-    from model_engine import (  # noqa: F401
-        AIEngine,
-        _write_model_artifacts,
-        create_gguf_model_file,
-        create_model,
-        create_model_file,
-        load_model_file,
-        merge_models,
-    )
-    from model_state import *  # noqa: F401,F403
-    from model_training import *  # noqa: F401,F403
-    from model_training import (  # noqa: F401
-        _action_policy_example,
-        _action_policy_held_out_examples,
-        _action_policy_metrics,
-        _action_policy_target,
-        _action_policy_validation_examples,
-        _network_from_model,
-        _pixel_training_example,
-        _pixel_validation_metrics,
-    )
-
+from .model_engine import AIEngine  # noqa: F401
+from .model_formats import (
+    decode_model_from_storage,
+    deserialize_model,
+    encode_model_for_storage,
+    load_stored_model,
+    save_stored_model,
+    serialize_gguf_model,
+    serialize_model,
+    validate_model,
+)
+from .model_io import (  # noqa: F401
+    _write_model_artifacts,
+    create_gguf_model_file,
+    create_model,
+    create_model_file,
+    load_model_file,
+)
+from .model_memory import MemoryStore, evaluate_memory_retrieval
+from .model_merge import merge_models  # noqa: F401
+from .model_network import TinyNetwork, softmax
+from .model_providers import (
+    BiocomputationProvider,
+    BiocomputationProviderError,
+    LLMProvider,
+    LLMProviderError,
+    normalize_provider_response,
+)
+from .model_rules import BehaviorEngine, RuleEngine, _js_number
+from .model_state import *  # noqa: F401,F403
+from .model_training import *  # noqa: F401,F403
+from .model_training import (  # noqa: F401
+    _action_policy_example,
+    _action_policy_held_out_examples,
+    _action_policy_metrics,
+    _action_policy_target,
+    _action_policy_validation_examples,
+    _network_from_model,
+    _pixel_training_example,
+    _pixel_validation_metrics,
+)
+from .model_utils import Random, clamp, now, random_float, random_int, uuid_bytes
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Create or train a Noesis model.")
