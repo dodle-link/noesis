@@ -122,7 +122,7 @@ The synchronous request body is:
 
 The gateway must return JSON with the same protocol and a `result` field. It should include a `provenance` object describing the platform, method/assay version, timestamps, and quality-control outcome. `AIEngine.compute_biological()` does not change model state.
 
-For long-running work, the gateway accepts `POST` at `NOESIS_BIOCOMPUTE_URL`, with an `Idempotency-Key` header, and returns a job object:
+For long-running work, the gateway accepts `POST` at `NOESIS_BIOCOMPUTE_URL`, with an `Idempotency-Key` header and `"mode": "async"` in the request body, and returns a job object:
 
 ```json
 {
@@ -134,4 +134,72 @@ For long-running work, the gateway accepts `POST` at `NOESIS_BIOCOMPUTE_URL`, wi
 Use `provider.submit_task(task, approval_id=..., idempotency_key=...)` to submit, `provider.get_job(job_id)` to poll `NOESIS_BIOCOMPUTE_JOBS_URL/{job_id}`, and `provider.cancel_job(job_id, approval_id=..., idempotency_key=...)` to request cancellation at `/cancel`. Valid statuses are `queued`, `running`, `succeeded`, `failed`, and `cancelled`; a succeeded job includes `result`. Cancellation is a request to the gateway, not a guarantee that a running platform operation can be stopped.
 
 The protocol is an integration contract, not a biological-computation standard or a platform adapter. The gateway must enforce permissions and operational limits, audit approvals and submissions, provide a platform-side stop procedure, and return sanitized errors. Test with mocks and the platform sandbox first, and follow the platform's and institution's applicable biosafety review before any real deployment.
+
+A reference gateway is in `gateway/src/compute/bio_gateway.py`. It runs one in-silico operation, `simulate-gene-circuit` (a repressilator ODE model), and runs no lab hardware or organisms. It has the same auth, approval, idempotent-job, and cancel behavior as the quantum reference gateway, and exposes `SIMULATE_GENE_CIRCUIT_SCHEMA` for the provider's `operation_schemas`:
+
+```bash
+export NOESIS_BIOCOMPUTE_APPROVALS=approval-1
+python3 gateway/run.py bio_gateway --port 8766
+```
+
+## Connect a quantum-computing service
+
+`QuantumProvider` is a client for a separately deployed gateway that fronts a quantum SDK or cloud service (for example Qiskit, Cirq, PennyLane, IBM Quantum, or Amazon Braket). Noesis does not simulate qubits or run circuits itself. It uses the same contract as `BiocomputationProvider`: HTTPS (or localhost), a bearer key, an operation allowlist with input schemas, a required human approval ID, and the `queued`/`running`/`succeeded`/`failed`/`cancelled` job lifecycle.
+
+Differences:
+
+- Environment variables are `NOESIS_QUANTUM_URL`, `NOESIS_QUANTUM_API_KEY`, and `NOESIS_QUANTUM_JOBS_URL`.
+- The protocol tag is `noesis-quantum/v1`.
+- Errors raise `QuantumProviderError`.
+
+```python
+from me import AIEngine, QuantumProvider
+
+provider = QuantumProvider(
+    operation_schemas={
+        "sample-circuit": {
+            "type": "object",
+            "properties": {
+                "qasm": {"type": "string", "minLength": 1, "maxLength": 20000},
+                "shots": {"type": "integer", "minimum": 1, "maximum": 4096},
+            },
+            "required": ["qasm", "shots"],
+            "additionalProperties": False,
+        }
+    }
+)
+result = AIEngine().compute_quantum(
+    {"operation": "sample-circuit", "inputs": {"qasm": "OPENQASM 2.0; ...", "shots": 1024}},
+    provider=provider,
+    approval_id="approval-issued-by-your-review-system",
+)
+print(result["result"])
+```
+
+The gateway should enforce qubit, depth, shot, and quota limits, return `provenance` (backend, calibration time, transpiler version), and prefer asynchronous jobs because hardware queues are slow. Results are measurement samples, so treat them as statistical and validate them before using them as model input.
+
+A reference gateway with a local statevector simulator (up to 12 qubits) is in `gateway/src/compute/quantum_gateway.py`. It implements the `sample-circuit` operation, bearer-key auth, approval checks, idempotent async jobs, and cancellation. Start it with:
+
+```bash
+export NOESIS_QUANTUM_APPROVALS=approval-1
+python3 gateway/run.py quantum_gateway --port 8765
+```
+
+Then point `QuantumProvider` at `http://127.0.0.1:8765/compute` with `jobs_endpoint="http://127.0.0.1:8765/jobs"` and `operation_schemas={"sample-circuit": SAMPLE_CIRCUIT_SCHEMA}` (importable from that module). Circuits are JSON: `{"qubits": 2, "gates": [{"gate": "h", "qubits": [0]}, {"gate": "cx", "qubits": [0, 1]}], "shots": 1024}`. It is noiseless and for development; swap the simulator for a real backend in production.
+
+To run circuits on Qiskit Aer instead, install `qiskit` and `qiskit-aer` and start the gateway with `NOESIS_QUANTUM_BACKEND=qiskit-aer`. The gateway fails at startup if they are missing; the request format and results are the same.
+
+### Reviewing proposed external tasks
+
+Application or model-driven code can queue a task without running it. Nothing is sent until a person supplies an approval ID:
+
+```python
+engine = AIEngine()
+proposal = engine.propose_compute("quantum", task, reason="check entanglement")
+print(engine.get_proposals())  # show to a reviewer
+engine.run_proposal(proposal["id"], provider, approval_id="approval-issued-by-your-review-system")
+# or: engine.discard_proposal(proposal["id"])
+```
+
+`kind` is `"quantum"` or `"biological"`. At most 20 proposals can be pending. They live in memory only and are not saved by `export_model()`. A proposal stays queued if the provider call fails, so it can be retried. Proposal events (`queued`, `executed`, `discarded`) carry no task contents.
 

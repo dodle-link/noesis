@@ -21,6 +21,10 @@ class ModelTestCase(unittest.TestCase):
         kwargs.setdefault("operation_schemas", {"example": {"type": "object"}})
         return self.model_module.BiocomputationProvider(endpoint, **kwargs)
 
+    def _quantum_provider(self, endpoint="https://quantum.example.test/compute", **kwargs):
+        kwargs.setdefault("operation_schemas", {"sample-circuit": {"type": "object"}})
+        return self.model_module.QuantumProvider(endpoint, **kwargs)
+
     def _single_unit_network(self):
         network = self.model_module.TinyNetwork(
             self.model_module.Random(1), input_size=1, hidden_size=1, output_size=1

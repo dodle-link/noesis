@@ -430,6 +430,180 @@ class ProviderTests(ModelTestCase):
         self.assertEqual(requests[2].get_method(), "POST")
         self.assertEqual(requests[2].get_header("Idempotency-key"), "cancel-123")
 
+    def test_quantum_provider_posts_versioned_task_and_returns_result(self):
+        response_body = {
+            "protocol": "noesis-quantum/v1",
+            "result": {"counts": {"00": 512, "11": 512}},
+            "run_id": "run-1",
+        }
+        provider = self._quantum_provider(api_key="test-key")
+
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = io.BytesIO(
+                json.dumps(response_body).encode()
+            )
+            result = provider.compute(
+                {"operation": "sample-circuit", "inputs": {"shots": 1024}},
+                approval_id="approval-123",
+            )
+
+        request = build_opener.return_value.open.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer test-key")
+        self.assertEqual(json.loads(request.data)["protocol"], "noesis-quantum/v1")
+        self.assertEqual(result, response_body)
+
+    def test_quantum_provider_rejects_biocompute_protocol_and_uses_own_error(self):
+        response = io.BytesIO(
+            json.dumps({"protocol": "noesis-biocompute/v1", "result": 1}).encode()
+        )
+        provider = self._quantum_provider()
+
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.return_value = response
+            with self.assertRaisesRegex(
+                self.model_module.QuantumProviderError, "noesis-quantum/v1"
+            ):
+                provider.compute({"operation": "sample-circuit"}, approval_id="approval-123")
+
+    def test_quantum_provider_enforces_schema_and_labels_errors(self):
+        provider = self._quantum_provider(
+            operation_schemas={
+                "sample-circuit": {
+                    "type": "object",
+                    "properties": {"shots": {"type": "integer", "minimum": 1, "maximum": 4096}},
+                    "required": ["shots"],
+                    "additionalProperties": False,
+                }
+            }
+        )
+
+        for task, message in (
+            ({"operation": "other", "inputs": {}}, "Quantum operation is not enabled"),
+            ({"operation": "sample-circuit", "inputs": {}}, "Quantum input 'inputs' is missing"),
+            ({"operation": "sample-circuit", "inputs": {"shots": 10**6}}, "Quantum input 'inputs.shots' exceeds"),
+        ):
+            with self.subTest(task=task), self.assertRaisesRegex(ValueError, message):
+                provider.compute(task, approval_id="approval-123")
+
+    def test_quantum_provider_requires_https_and_reads_quantum_environment(self):
+        with self.assertRaisesRegex(ValueError, "HTTPS"):
+            self.model_module.QuantumProvider("http://quantum.example.test/compute")
+        with patch.dict(
+            "os.environ",
+            {
+                "NOESIS_QUANTUM_URL": "https://quantum.example.test/compute",
+                "NOESIS_QUANTUM_API_KEY": "env-key",
+            },
+        ):
+            provider = self.model_module.QuantumProvider()
+        self.assertEqual(provider.endpoint, "https://quantum.example.test/compute")
+        self.assertEqual(provider.api_key, "env-key")
+        with patch.dict("os.environ", {}, clear=True), self.assertRaisesRegex(
+            ValueError, "NOESIS_QUANTUM_URL"
+        ):
+            self.model_module.QuantumProvider()
+
+    def test_quantum_provider_submits_and_polls_async_jobs(self):
+        streams = [
+            io.BytesIO(json.dumps({"protocol": "noesis-quantum/v1", "job": job}).encode())
+            for job in (
+                {"id": "q-1", "status": "queued"},
+                {"id": "q-1", "status": "succeeded", "result": {"counts": {"0": 1}}},
+            )
+        ]
+        provider = self._quantum_provider(jobs_endpoint="https://quantum.example.test/jobs")
+
+        with patch("urllib.request.build_opener") as build_opener:
+            build_opener.return_value.open.side_effect = streams
+            submitted = provider.submit_task(
+                {"operation": "sample-circuit"},
+                approval_id="approval-123",
+                idempotency_key="request-1",
+            )
+            finished = provider.get_job("q-1")
+
+        self.assertEqual(submitted["job"]["status"], "queued")
+        self.assertEqual(finished["job"]["result"], {"counts": {"0": 1}})
+        with self.assertRaisesRegex(ValueError, "NOESIS_QUANTUM_JOBS_URL"):
+            self._quantum_provider().get_job("q-1")
+
+    def test_engine_submits_quantum_task_without_mutating_model(self):
+        class FakeProvider:
+            def compute(self, task, *, approval_id, idempotency_key=None):
+                self.task = task
+                self.approval_id = approval_id
+                return {"protocol": "fake", "result": 3}
+
+        provider = FakeProvider()
+        engine = self.model_module.AIEngine()
+        initial_cycle = engine.get_state()["cycle"]
+        task = {"operation": "sample-circuit", "inputs": {"shots": 8}}
+
+        result = engine.compute_quantum(task, provider, approval_id="approval-123")
+
+        self.assertEqual(provider.task, task)
+        self.assertEqual(provider.approval_id, "approval-123")
+        self.assertEqual(result["result"], 3)
+        self.assertEqual(engine.get_state()["cycle"], initial_cycle)
+        with self.assertRaisesRegex(ValueError, "approval ID"):
+            engine.compute_quantum(task, provider, approval_id=" ")
+
+    def test_compute_proposals_need_approval_and_survive_provider_failure(self):
+        events = []
+
+        class FlakyProvider:
+            calls = 0
+
+            def compute(self, task, *, approval_id, idempotency_key=None):
+                FlakyProvider.calls += 1
+                if FlakyProvider.calls == 1:
+                    raise RuntimeError("provider down")
+                return {"protocol": "fake", "result": task["inputs"]["x"]}
+
+        engine = self.model_module.AIEngine(event_callback=events.append)
+        task = {"operation": "sample-circuit", "inputs": {"x": 5}}
+        proposal = engine.propose_compute("quantum", task, reason="explore entanglement")
+        task["inputs"]["x"] = 99
+
+        self.assertEqual(engine.get_proposals()[0]["task"]["inputs"]["x"], 5)
+        self.assertEqual(proposal["reason"], "explore entanglement")
+        with self.assertRaisesRegex(ValueError, "approval ID"):
+            engine.run_proposal(proposal["id"], FlakyProvider(), approval_id=" ")
+        self.assertEqual(FlakyProvider.calls, 0)
+        with self.assertRaises(RuntimeError):
+            engine.run_proposal(proposal["id"], FlakyProvider(), approval_id="approval-1")
+        self.assertEqual(len(engine.get_proposals()), 1)
+        result = engine.run_proposal(proposal["id"], FlakyProvider(), approval_id="approval-1")
+        self.assertEqual(result["result"], 5)
+        self.assertEqual(engine.get_proposals(), [])
+        self.assertEqual([event["outcome"] for event in events], ["queued", "executed"])
+        self.assertNotIn("task", events[0])
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            engine.run_proposal(proposal["id"], FlakyProvider(), approval_id="approval-1")
+
+    def test_compute_proposals_validate_kind_task_and_queue_size(self):
+        engine = self.model_module.AIEngine()
+        for kind, task in (("chemical", {}), ("quantum", []), ("quantum", None)):
+            with self.subTest(kind=kind), self.assertRaises(ValueError):
+                engine.propose_compute(kind, task)
+        with self.assertRaises(ValueError):
+            engine.propose_compute("quantum", {}, reason=5)
+        for _ in range(20):
+            engine.propose_compute("biological", {"operation": "x"})
+        with self.assertRaisesRegex(ValueError, "Too many"):
+            engine.propose_compute("biological", {"operation": "x"})
+        first = engine.get_proposals()[0]["id"]
+        engine.discard_proposal(first)
+        self.assertEqual(len(engine.get_proposals()), 19)
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            engine.discard_proposal(first)
+
+    def test_proposals_are_not_saved_in_the_exported_model(self):
+        engine = self.model_module.AIEngine()
+        engine.propose_compute("quantum", {"operation": "sample-circuit"})
+        restored = self.model_module.AIEngine.import_model(engine.export_model())
+        self.assertEqual(restored.get_proposals(), [])
+
     def test_gemini_provider_extracts_generated_reply(self):
         response = io.BytesIO(
             json.dumps(

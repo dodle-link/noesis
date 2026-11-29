@@ -27,6 +27,10 @@ gateway/
 │   │   ├── add_external_lib.py
 │   │   ├── install_dependency.py
 │   │   └── launch_noesis_env.py
+│   ├── compute/                # Reference compute gateways (core/model providers)
+│   │   ├── compute_gateway.py  # Shared auth, approval, job, and HTTP logic
+│   │   ├── quantum_gateway.py  # noesis-quantum/v1 (statevector simulator)
+│   │   └── bio_gateway.py      # noesis-biocompute/v1 (in-silico gene circuit)
 │   └── tools/                  # Utility tools and helpers
 │       ├── install.py
 │       ├── link_fish.py

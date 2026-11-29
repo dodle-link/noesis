@@ -35,6 +35,8 @@ You can pass DODL models or supported model paths. ONNX loading requires `pip in
 - `merge_models(model_a, model_b, alpha=0.5)` blends network weights.
 - `LLMProvider(...)` configures a text-generation service; `AIEngine.respond(...)` requests a reply and runs one local cycle.
 - `BiocomputationProvider(...)` configures an allowlisted gateway client; `AIEngine.compute_biological(...)` submits an approved task without changing model state. `submit_task()`, `get_job()`, and `cancel_job()` provide asynchronous job handling.
+- `QuantumProvider(...)` is the same gateway client for quantum computing (`noesis-quantum/v1`, `NOESIS_QUANTUM_*`); `AIEngine.compute_quantum(...)` submits an approved task without changing model state.
+- `AIEngine.propose_compute(...)`, `get_proposals()`, `run_proposal(...)`, and `discard_proposal(...)` queue external tasks for human approval before they run; proposals are not saved in the model.
 
 Model validation checks network tensors and runtime metadata used by the engine. Serialization does not mutate its input; `AIEngine.export_model()` synchronizes live state and the update timestamp before serializing.
 

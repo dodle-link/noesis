@@ -34,7 +34,7 @@ def _validate_json_value(value, max_depth=64):
             raise ValueError("Value must contain finite JSON values.")
 
 
-def _validate_input_schema(value, schema, path="inputs"):
+def _validate_input_schema(value, schema, path="inputs", label="Biocomputation"):
     supported_keywords = {
         "type",
         "enum",
@@ -50,7 +50,7 @@ def _validate_input_schema(value, schema, path="inputs"):
         "maximum",
     }
     if not isinstance(schema, dict) or set(schema) - supported_keywords:
-        raise ValueError("Biocomputation input schema is invalid or unsupported.")
+        raise ValueError(f"{label} input schema is invalid or unsupported.")
 
     expected_type = schema.get("type")
     type_checks = {
@@ -65,32 +65,32 @@ def _validate_input_schema(value, schema, path="inputs"):
     if expected_type is not None:
         check = type_checks.get(expected_type)
         if check is None or not check(value):
-            raise ValueError(f"Biocomputation input '{path}' has the wrong type.")
+            raise ValueError(f"{label} input '{path}' has the wrong type.")
     if "enum" in schema and value not in schema["enum"]:
-        raise ValueError(f"Biocomputation input '{path}' is not an allowed value.")
+        raise ValueError(f"{label} input '{path}' is not an allowed value.")
 
     if isinstance(value, dict):
         properties = schema.get("properties", {})
         required = schema.get("required", [])
         additional = schema.get("additionalProperties", True)
         if not isinstance(properties, dict) or not isinstance(required, list):
-            raise ValueError("Biocomputation input schema is invalid.")
+            raise ValueError(f"{label} input schema is invalid.")
         if any(not isinstance(key, str) for key in required):
-            raise ValueError("Biocomputation input schema is invalid.")
+            raise ValueError(f"{label} input schema is invalid.")
         missing = [key for key in required if key not in value]
         if missing:
-            raise ValueError(f"Biocomputation input '{path}' is missing required fields.")
+            raise ValueError(f"{label} input '{path}' is missing required fields.")
         for key, item in value.items():
             child_path = f"{path}.{key}"
             if key in properties:
-                _validate_input_schema(item, properties[key], child_path)
+                _validate_input_schema(item, properties[key], child_path, label)
             elif additional is False:
-                raise ValueError(f"Biocomputation input '{child_path}' is not allowed.")
+                raise ValueError(f"{label} input '{child_path}' is not allowed.")
             elif isinstance(additional, dict):
-                _validate_input_schema(item, additional, child_path)
+                _validate_input_schema(item, additional, child_path, label)
     elif isinstance(value, list) and "items" in schema:
         for index, item in enumerate(value):
-            _validate_input_schema(item, schema["items"], f"{path}[{index}]")
+            _validate_input_schema(item, schema["items"], f"{path}[{index}]", label)
 
     limits = {
         str: ("minLength", "maxLength"),
@@ -99,14 +99,14 @@ def _validate_input_schema(value, schema, path="inputs"):
     for value_type, (minimum_key, maximum_key) in limits.items():
         if isinstance(value, value_type):
             if minimum_key in schema and len(value) < schema[minimum_key]:
-                raise ValueError(f"Biocomputation input '{path}' is too short.")
+                raise ValueError(f"{label} input '{path}' is too short.")
             if maximum_key in schema and len(value) > schema[maximum_key]:
-                raise ValueError(f"Biocomputation input '{path}' is too long.")
+                raise ValueError(f"{label} input '{path}' is too long.")
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         if "minimum" in schema and value < schema["minimum"]:
-            raise ValueError(f"Biocomputation input '{path}' is below its minimum.")
+            raise ValueError(f"{label} input '{path}' is below its minimum.")
         if "maximum" in schema and value > schema["maximum"]:
-            raise ValueError(f"Biocomputation input '{path}' exceeds its maximum.")
+            raise ValueError(f"{label} input '{path}' exceeds its maximum.")
 
 
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -142,14 +142,25 @@ class LLMProviderError(RuntimeError):
     pass
 
 
-class BiocomputationProviderError(RuntimeError):
+class GatewayProviderError(RuntimeError):
     pass
 
 
-class BiocomputationProvider:
-    """Client for a schema-gated Noesis biocomputation gateway."""
+class BiocomputationProviderError(GatewayProviderError):
+    pass
 
-    PROTOCOL = "noesis-biocompute/v1"
+
+class QuantumProviderError(GatewayProviderError):
+    pass
+
+
+class _GatewayProvider:
+    """Shared client for schema-gated, approval-gated compute gateways."""
+
+    PROTOCOL = None
+    LABEL = None
+    ENV_PREFIX = None
+    ERROR = GatewayProviderError
     MAX_PAYLOAD_SIZE = 1024 * 1024
     JOB_STATUSES = frozenset(("queued", "running", "succeeded", "failed", "cancelled"))
 
@@ -161,43 +172,42 @@ class BiocomputationProvider:
         operation_schemas=None,
         jobs_endpoint=None,
     ):
-        self.endpoint = endpoint or os.environ.get("NOESIS_BIOCOMPUTE_URL")
+        label = self.LABEL
+        self.endpoint = endpoint or os.environ.get(f"{self.ENV_PREFIX}_URL")
         if not self.endpoint:
-            raise ValueError("Set NOESIS_BIOCOMPUTE_URL or pass endpoint.")
+            raise ValueError(f"Set {self.ENV_PREFIX}_URL or pass endpoint.")
         if not isinstance(self.endpoint, str):
-            raise ValueError("Biocomputation endpoint must be a URL string.")
+            raise ValueError(f"{label} endpoint must be a URL string.")
         try:
             parsed_endpoint = urllib.parse.urlsplit(self.endpoint)
             hostname = parsed_endpoint.hostname
             _ = parsed_endpoint.port
         except ValueError as error:
-            raise ValueError("Biocomputation endpoint is malformed.") from error
+            raise ValueError(f"{label} endpoint is malformed.") from error
         local_hosts = {"localhost", "127.0.0.1", "::1"}
         if parsed_endpoint.scheme != "https" and not (
             parsed_endpoint.scheme == "http" and hostname in local_hosts
         ):
-            raise ValueError("Biocomputation endpoint must use HTTPS (HTTP is allowed for localhost).")
+            raise ValueError(f"{label} endpoint must use HTTPS (HTTP is allowed for localhost).")
         if not hostname:
-            raise ValueError("Biocomputation endpoint must include a hostname.")
+            raise ValueError(f"{label} endpoint must include a hostname.")
         if any(character.isspace() for character in hostname):
-            raise ValueError("Biocomputation endpoint hostname is malformed.")
+            raise ValueError(f"{label} endpoint hostname is malformed.")
         if parsed_endpoint.username is not None or parsed_endpoint.password is not None:
-            raise ValueError("Biocomputation endpoint must not contain credentials.")
+            raise ValueError(f"{label} endpoint must not contain credentials.")
         if "#" in self.endpoint:
-            raise ValueError("Biocomputation endpoint must not contain a fragment.")
+            raise ValueError(f"{label} endpoint must not contain a fragment.")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise ValueError("Biocomputation timeout must be a positive finite number.")
+            raise ValueError(f"{label} timeout must be a positive finite number.")
         try:
             timeout = float(timeout)
         except (OverflowError, ValueError) as error:
-            raise ValueError(
-                "Biocomputation timeout must be a positive finite number."
-            ) from error
+            raise ValueError(f"{label} timeout must be a positive finite number.") from error
         if not math.isfinite(timeout) or timeout <= 0:
-            raise ValueError("Biocomputation timeout must be a positive finite number.")
-        self.api_key = api_key or os.environ.get("NOESIS_BIOCOMPUTE_API_KEY")
+            raise ValueError(f"{label} timeout must be a positive finite number.")
+        self.api_key = api_key or os.environ.get(f"{self.ENV_PREFIX}_API_KEY")
         if self.api_key is not None and not isinstance(self.api_key, str):
-            raise ValueError("Biocomputation API key must be a string.")
+            raise ValueError(f"{label} API key must be a string.")
         if operation_schemas is not None and (
             not isinstance(operation_schemas, dict)
             or any(
@@ -207,62 +217,60 @@ class BiocomputationProvider:
                 for operation, schema in operation_schemas.items()
             )
         ):
-            raise ValueError("Biocomputation operation schemas must be a mapping of names to objects.")
+            raise ValueError(f"{label} operation schemas must be a mapping of names to objects.")
         self.operation_schemas = dict(operation_schemas or {})
-        self.jobs_endpoint = jobs_endpoint or os.environ.get("NOESIS_BIOCOMPUTE_JOBS_URL")
+        self.jobs_endpoint = jobs_endpoint or os.environ.get(f"{self.ENV_PREFIX}_JOBS_URL")
         if self.jobs_endpoint:
             try:
                 parsed_jobs = urllib.parse.urlsplit(self.jobs_endpoint)
                 jobs_origin = _SameOriginRedirectHandler._origin(parsed_jobs)
                 _ = parsed_jobs.port
             except (AttributeError, ValueError) as error:
-                raise ValueError("Biocomputation jobs endpoint is malformed.") from error
+                raise ValueError(f"{label} jobs endpoint is malformed.") from error
             if (
                 not parsed_jobs.hostname
                 or parsed_jobs.query
                 or parsed_jobs.fragment
                 or jobs_origin != _SameOriginRedirectHandler._origin(parsed_endpoint)
             ):
-                raise ValueError("Biocomputation jobs endpoint must be a same-origin URL without query or fragment.")
+                raise ValueError(f"{label} jobs endpoint must be a same-origin URL without query or fragment.")
         self.timeout = timeout
 
     @staticmethod
-    def _validate_approval_id(approval_id):
+    def _validate_token(value, message):
         if (
-            not isinstance(approval_id, str)
-            or not approval_id.strip()
-            or len(approval_id) > 256
-            or "\r" in approval_id
-            or "\n" in approval_id
+            not isinstance(value, str)
+            or not value.strip()
+            or len(value) > 256
+            or "\r" in value
+            or "\n" in value
         ):
-            raise ValueError("A valid human approval ID is required.")
+            raise ValueError(message)
 
-    @staticmethod
-    def _validate_idempotency_key(idempotency_key):
-        if (
-            not isinstance(idempotency_key, str)
-            or not idempotency_key.strip()
-            or len(idempotency_key) > 256
-            or "\r" in idempotency_key
-            or "\n" in idempotency_key
-        ):
-            raise ValueError("A valid idempotency key is required.")
+    @classmethod
+    def _validate_approval_id(cls, approval_id):
+        cls._validate_token(approval_id, "A valid human approval ID is required.")
+
+    @classmethod
+    def _validate_idempotency_key(cls, idempotency_key):
+        cls._validate_token(idempotency_key, "A valid idempotency key is required.")
 
     def _validate_task(self, task):
+        label = self.LABEL
         if not isinstance(task, dict):
-            raise ValueError("Biocomputation task must be a JSON object.")
+            raise ValueError(f"{label} task must be a JSON object.")
         if set(task) - {"operation", "inputs"}:
-            raise ValueError("Biocomputation task contains unsupported fields.")
+            raise ValueError(f"{label} task contains unsupported fields.")
         operation = task.get("operation")
         if not isinstance(operation, str) or not operation.strip():
-            raise ValueError("Biocomputation task must include a non-empty operation.")
+            raise ValueError(f"{label} task must include a non-empty operation.")
         if operation not in self.operation_schemas:
-            raise ValueError("Biocomputation operation is not enabled by a configured input schema.")
+            raise ValueError(f"{label} operation is not enabled by a configured input schema.")
         inputs = task.get("inputs", {})
         if not isinstance(inputs, dict):
-            raise ValueError("Biocomputation task inputs must be a JSON object.")
+            raise ValueError(f"{label} task inputs must be a JSON object.")
         _validate_json_value(task)
-        _validate_input_schema(inputs, self.operation_schemas[operation])
+        _validate_input_schema(inputs, self.operation_schemas[operation], label=label)
         return operation
 
     def _encode_payload(self, body):
@@ -274,12 +282,14 @@ class BiocomputationProvider:
                 allow_nan=False,
             ).encode("utf-8")
         except (TypeError, ValueError, RecursionError) as error:
-            raise ValueError("Biocomputation task must contain finite JSON values.") from error
+            raise ValueError(f"{self.LABEL} task must contain finite JSON values.") from error
         if len(payload) > self.MAX_PAYLOAD_SIZE:
-            raise ValueError("Biocomputation task exceeds the 1 MiB payload limit.")
+            raise ValueError(f"{self.LABEL} task exceeds the 1 MiB payload limit.")
         return payload
 
     def _request_json(self, url, method, body=None, idempotency_key=None):
+        label = self.LABEL
+        error_type = self.ERROR
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
@@ -308,15 +318,16 @@ class BiocomputationProvider:
                     if media_type != "application/json" and not media_type.endswith(
                         "+json"
                     ):
-                        raise BiocomputationProviderError(
-                            "Biocomputation service response must use a JSON content type."
+                        raise error_type(
+                            f"{label} service response must use a JSON content type."
                         )
                 response_data = response.read(self.MAX_PAYLOAD_SIZE + 1)
         except urllib.error.HTTPError as error:
-            raise BiocomputationProviderError(
-                f"Biocomputation service returned HTTP {error.code}."
+            error.close()
+            raise error_type(
+                f"{label} service returned HTTP {error.code}."
             ) from error
-        except BiocomputationProviderError:
+        except error_type:
             raise
         except (
             urllib.error.URLError,
@@ -325,54 +336,56 @@ class BiocomputationProvider:
             http.client.HTTPException,
             ValueError,
         ) as error:
-            raise BiocomputationProviderError(
-                f"Biocomputation service request failed ({type(error).__name__})."
+            raise error_type(
+                f"{label} service request failed ({type(error).__name__})."
             ) from error
         if len(response_data) > self.MAX_PAYLOAD_SIZE:
-            raise BiocomputationProviderError("Biocomputation response exceeds the 1 MiB limit.")
+            raise error_type(f"{label} response exceeds the 1 MiB limit.")
         try:
             result = json.loads(
                 response_data.decode("utf-8"), parse_constant=_reject_json_constant
             )
         except (UnicodeDecodeError, ValueError, RecursionError) as error:
-            raise BiocomputationProviderError(
-                "Biocomputation service returned invalid JSON."
+            raise error_type(
+                f"{label} service returned invalid JSON."
             ) from error
         if not isinstance(result, dict) or result.get("protocol") != self.PROTOCOL:
-            raise BiocomputationProviderError(
-                f"Biocomputation response must include protocol '{self.PROTOCOL}'."
+            raise error_type(
+                f"{label} response must include protocol '{self.PROTOCOL}'."
             )
         try:
             _validate_json_value(result)
         except ValueError as error:
-            raise BiocomputationProviderError(
-                "Biocomputation service returned an invalid or overly nested JSON value."
+            raise error_type(
+                f"{label} service returned an invalid or overly nested JSON value."
             ) from error
         return result
 
     def _validate_job_response(self, result):
+        label = self.LABEL
+        error_type = self.ERROR
         job = result.get("job")
         if not isinstance(job, dict):
-            raise BiocomputationProviderError("Biocomputation response must include a job object.")
+            raise error_type(f"{label} response must include a job object.")
         if not isinstance(job.get("id"), str) or not job["id"].strip():
-            raise BiocomputationProviderError("Biocomputation job ID must be a non-empty string.")
+            raise error_type(f"{label} job ID must be a non-empty string.")
         if job.get("status") not in self.JOB_STATUSES:
-            raise BiocomputationProviderError("Biocomputation job status is invalid.")
+            raise error_type(f"{label} job status is invalid.")
         if job["status"] == "succeeded" and "result" not in job:
-            raise BiocomputationProviderError(
-                "A succeeded biocomputation job must include a result."
+            raise error_type(
+                f"A succeeded {label.lower()} job must include a result."
             )
         if "provenance" in job and not isinstance(job["provenance"], dict):
-            raise BiocomputationProviderError("Biocomputation job provenance must be an object.")
+            raise error_type(f"{label} job provenance must be an object.")
         if "error" in job and not isinstance(job["error"], str):
-            raise BiocomputationProviderError("Biocomputation job error must be a string.")
+            raise error_type(f"{label} job error must be a string.")
         return result
 
     def _job_url(self, job_id, action=None):
         if not self.jobs_endpoint:
-            raise ValueError("Set NOESIS_BIOCOMPUTE_JOBS_URL to use asynchronous jobs.")
+            raise ValueError(f"Set {self.ENV_PREFIX}_JOBS_URL to use asynchronous jobs.")
         if not isinstance(job_id, str) or not job_id.strip() or len(job_id) > 256:
-            raise ValueError("Biocomputation job ID must be a non-empty string.")
+            raise ValueError(f"{self.LABEL} job ID must be a non-empty string.")
         url = f"{self.jobs_endpoint.rstrip('/')}/{urllib.parse.quote(job_id, safe='')}"
         if action:
             url = f"{url}/{action}"
@@ -387,16 +400,12 @@ class BiocomputationProvider:
             {"protocol": self.PROTOCOL, "task": task, "approval_id": approval_id},
             idempotency_key=idempotency_key,
         )
-        if (
-            "result" not in result
-        ):
-            raise BiocomputationProviderError(
-                "Biocomputation response must include a result."
-            )
+        if "result" not in result:
+            raise self.ERROR(f"{self.LABEL} response must include a result.")
         for field in ("provider", "run_id"):
             if field in result and not isinstance(result[field], str):
-                raise BiocomputationProviderError(
-                    f"Biocomputation response field '{field}' must be a string."
+                raise self.ERROR(
+                    f"{self.LABEL} response field '{field}' must be a string."
                 )
         return result
 
@@ -407,7 +416,7 @@ class BiocomputationProvider:
         result = self._request_json(
             self.endpoint,
             "POST",
-            {"protocol": self.PROTOCOL, "task": task, "approval_id": approval_id},
+            {"protocol": self.PROTOCOL, "task": task, "approval_id": approval_id, "mode": "async"},
             idempotency_key=idempotency_key,
         )
         return self._validate_job_response(result)
@@ -426,6 +435,24 @@ class BiocomputationProvider:
             idempotency_key=idempotency_key,
         )
         return self._validate_job_response(result)
+
+
+class BiocomputationProvider(_GatewayProvider):
+    """Client for a schema-gated Noesis biocomputation gateway."""
+
+    PROTOCOL = "noesis-biocompute/v1"
+    LABEL = "Biocomputation"
+    ENV_PREFIX = "NOESIS_BIOCOMPUTE"
+    ERROR = BiocomputationProviderError
+
+
+class QuantumProvider(_GatewayProvider):
+    """Client for a schema-gated Noesis quantum-computing gateway."""
+
+    PROTOCOL = "noesis-quantum/v1"
+    LABEL = "Quantum"
+    ENV_PREFIX = "NOESIS_QUANTUM"
+    ERROR = QuantumProviderError
 
 
 class LLMProvider:

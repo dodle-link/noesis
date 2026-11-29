@@ -50,6 +50,8 @@ from .model_providers import (
     BiocomputationProviderError,
     LLMProvider,
     LLMProviderError,
+    QuantumProvider,
+    QuantumProviderError,
     normalize_provider_response,
 )
 from .model_rules import BehaviorEngine, RuleEngine, _js_number

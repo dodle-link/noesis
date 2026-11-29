@@ -18,6 +18,8 @@ def show_menu():
     print("9. start_api       - Start NOE API Server")
     print("0. stop_api        - Stop NOE API Server")
     print("s. api_status      - Check NOE API Status")
+    print("   quantum_gateway - Run the reference quantum gateway (noesis-quantum/v1)")
+    print("   bio_gateway     - Run the reference biocompute gateway (noesis-biocompute/v1)")
     print("h. help            - Show this menu")
     print("q. quit            - Exit this menu")
     print("==================================")
@@ -38,6 +40,11 @@ def run_api(cmd, *args):
     subprocess.run([sys.executable, path, cmd] + list(args))
 
 
+def run_compute_gateway(module):
+    path = os.path.join(os.path.dirname(__file__), "src", "compute", f"{module}.py")
+    return lambda args: subprocess.run([sys.executable, path] + list(args))
+
+
 COMMANDS = {
     "run": lambda args: run_script("run", args),
     "install": lambda args: run_script("install", args),
@@ -50,6 +57,8 @@ COMMANDS = {
     "start_api": lambda args: run_api("start"),
     "stop_api": lambda args: run_api("stop"),
     "api_status": lambda args: run_api("status"),
+    "quantum_gateway": run_compute_gateway("quantum_gateway"),
+    "bio_gateway": run_compute_gateway("bio_gateway"),
     "help": lambda args: show_menu(),
 }
 

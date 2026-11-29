@@ -59,7 +59,31 @@ A few details worth knowing:
 
 Every snapshot also carries `workspace.presentSelf`, inspired by Present Self Theory: `here` is the input (not a physical place), `now` is the timestamp and step cycle, and `self` is the pre-action state, previous action, and simulated bio signals. It's saved with the model and broadcast with the workspace, but has no say in which action is chosen.
 
-All of this is software bookkeeping. It isn't a biological measurement, a quantum simulation, or evidence of consciousness.
+All of this is software bookkeeping. It isn't a biological measurement, a quantum simulation, or evidence of consciousness. Biocomputation and quantum results come only from an external gateway you connect, as described below.
+
+## External compute
+
+The model can send explicit tasks to a separately deployed biocomputation or quantum-computing gateway. It does not run either itself, and model actions never trigger these calls.
+
+```python
+from me import AIEngine, QuantumProvider
+
+provider = QuantumProvider(
+    "http://127.0.0.1:8765/compute",
+    jobs_endpoint="http://127.0.0.1:8765/jobs",
+    operation_schemas={"sample-circuit": {"type": "object"}},
+)
+engine = AIEngine()
+result = engine.compute_quantum(
+    {"operation": "sample-circuit", "inputs": {"qubits": 1, "gates": [{"gate": "h", "qubits": [0]}], "shots": 100}},
+    provider,
+    approval_id="approval-issued-by-your-review-system",
+)
+```
+
+- `BiocomputationProvider` and `QuantumProvider` share one client: HTTPS (or localhost), a bearer key, an allowlist of operations with input schemas, a required human approval ID, and an async job lifecycle (`submit_task`, `get_job`, `cancel_job`). `compute_biological()` and `compute_quantum()` don't change model state.
+- To queue a task for review instead, use `propose_compute()`, then `run_proposal()` with an approval ID or `discard_proposal()`. Proposals are in memory only and are not saved with the model.
+- Reference gateways for development are in `gateway/src/compute/`: a statevector quantum simulator (optional Qiskit Aer backend) and an in-silico gene-circuit simulation. Start them with `python3 gateway/run.py quantum_gateway` or `bio_gateway`. See [Providers](https://github.com/dodle-link/noesis/blob/main/core/docs/model-providers.md) for setup.
 
 ## Training
 
@@ -97,14 +121,14 @@ This overwrites `noe-pixel-model.dodl` and `noe-pixel-model.F32.gguf` and leaves
 - `model_network.py`, `model_memory.py`, `model_rules.py`, `model_utils.py`: the network (SGD, mini-batch, Adam), memory store, rule and behavior engines, and helpers.
 - `model_types.py`: `TypedDict` definitions for the model, state, workspace, memory items, and `step()` result.
 - `model_config.py`, `model_formats.py`: model limits and file handling.
-- `model_providers.py`: language-model and biocomputation clients.
+- `model_providers.py`: language-model, biocomputation, and quantum-computing clients.
 - `index.html`, `me.js`, `pixel_model.mjs`: the browser demo.
 - `noe-model*` and `noe-pixel-model*`: the bundled agent and pixel models.
 
 ## Reference
 
 - [Model files and API](https://github.com/dodle-link/noesis/blob/main/core/docs/model-formats.md): DODL, GGUF, serialization, merging.
-- [Providers](https://github.com/dodle-link/noesis/blob/main/core/docs/model-providers.md): language-model replies and the biocomputation gateway.
+- [Providers](https://github.com/dodle-link/noesis/blob/main/core/docs/model-providers.md): language-model replies and the biocomputation and quantum gateways.
 - [Training](https://github.com/dodle-link/noesis/blob/main/core/docs/model-training.md) and [evaluation](https://github.com/dodle-link/noesis/blob/main/core/docs/model-evaluation.md).
 
 ## License and contributing
@@ -116,5 +140,7 @@ If you change behavior, update the docs and run this from `core`:
 ```bash
 python3 -m unittest discover -s tests -p 'test_model*.py'
 ```
+
+If you change the reference gateways, also run `python3 -m unittest discover -s tests` from `gateway`.
 
 CI also runs `ruff check` and `pyright` using `core/pyproject.toml`. `model` is a package with relative imports, so from `core` use `python3 -m model.me --help`. `python3 me.py` from `core/model` still works because `me.py` re-enters through the package.

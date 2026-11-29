@@ -5,6 +5,7 @@ import copy
 import logging
 import math
 import time
+import uuid
 from array import array
 from typing import Any, cast
 
@@ -16,6 +17,7 @@ from .model_network import TinyNetwork
 from .model_providers import (
     BiocomputationProvider,
     LLMProvider,
+    QuantumProvider,
     normalize_provider_response,
 )
 from .model_rules import BehaviorEngine, RuleEngine
@@ -40,6 +42,8 @@ from .model_utils import Random, clamp, now
 logger = logging.getLogger(__name__)
 
 DECISION_SOURCES = ("safety_rule", "rule", "goal", "prediction", "policy", "behavior")
+COMPUTE_KINDS = ("biological", "quantum")
+MAX_PENDING_PROPOSALS = 20
 
 
 class AIEngine:
@@ -50,6 +54,7 @@ class AIEngine:
         validate_model(self.model)
         self.provider = provider
         self.event_callback = event_callback
+        self._proposals = {}
         self.random = Random(self.model["randomSeed"])
         stored_network = self.model["network"]
         self.network = TinyNetwork.from_arrays(
@@ -504,14 +509,71 @@ class AIEngine:
         self, task, provider=None, *, approval_id, idempotency_key=None
     ):
         """Submit an explicit task to a biological-computation service."""
+        return self._compute_external(
+            provider or BiocomputationProvider(), task, approval_id, idempotency_key
+        )
+
+    def compute_quantum(
+        self, task, provider=None, *, approval_id, idempotency_key=None
+    ):
+        """Submit an explicit task to a quantum-computing service."""
+        return self._compute_external(
+            provider or QuantumProvider(), task, approval_id, idempotency_key
+        )
+
+    @staticmethod
+    def _compute_external(provider, task, approval_id, idempotency_key):
         if not isinstance(approval_id, str) or not approval_id.strip():
             raise ValueError("A valid human approval ID is required.")
-        active_provider = provider or BiocomputationProvider()
-        return active_provider.compute(
+        return provider.compute(
             task,
             approval_id=approval_id,
             idempotency_key=idempotency_key,
         )
+
+    def propose_compute(self, kind, task, reason=""):
+        """Queue an external task for human review; nothing runs until run_proposal() gets an approval ID."""
+        if kind not in COMPUTE_KINDS:
+            raise ValueError(f"Compute kind must be one of {COMPUTE_KINDS}.")
+        if not isinstance(task, dict):
+            raise ValueError("Compute task must be a JSON object.")
+        if not isinstance(reason, str):
+            raise ValueError("Proposal reason must be a string.")
+        if len(self._proposals) >= MAX_PENDING_PROPOSALS:
+            raise ValueError("Too many pending compute proposals.")
+        proposal = {
+            "id": uuid.uuid4().hex,
+            "kind": kind,
+            "task": copy.deepcopy(task),
+            "reason": reason[:500],
+        }
+        self._proposals[proposal["id"]] = proposal
+        self._emit_event({"event": "compute_proposal", "outcome": "queued", "kind": kind})
+        return copy.deepcopy(proposal)
+
+    def get_proposals(self):
+        return [copy.deepcopy(proposal) for proposal in self._proposals.values()]
+
+    def discard_proposal(self, proposal_id):
+        if self._proposals.pop(proposal_id, None) is None:
+            raise ValueError("Unknown compute proposal.")
+        self._emit_event({"event": "compute_proposal", "outcome": "discarded"})
+
+    def run_proposal(self, proposal_id, provider=None, *, approval_id, idempotency_key=None):
+        """Run a queued proposal; it stays queued if the provider fails so it can be retried."""
+        proposal = self._proposals.get(proposal_id)
+        if proposal is None:
+            raise ValueError("Unknown compute proposal.")
+        run = self.compute_biological if proposal["kind"] == "biological" else self.compute_quantum
+        result = run(
+            copy.deepcopy(proposal["task"]),
+            provider,
+            approval_id=approval_id,
+            idempotency_key=idempotency_key,
+        )
+        self._proposals.pop(proposal_id, None)
+        self._emit_event({"event": "compute_proposal", "outcome": "executed", "kind": proposal["kind"]})
+        return result
 
     def sync_model(self):
         self.model["updatedAt"] = now()
