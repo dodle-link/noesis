@@ -210,4 +210,4 @@ CI also runs `ruff check` and `pyright` using `core/pyproject.toml`.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Some components carry their own license files.
+MIT, see [LICENSE](https://github.com/dodle-link/noesis/blob/main/core/model/LICENSE). Some components carry their own license files.
