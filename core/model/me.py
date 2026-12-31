@@ -21,10 +21,23 @@ if not __package__:
     runpy.run_module("model.me", run_name="__main__", alter_sys=True)
     raise SystemExit
 
+from .model_action import (  # noqa: F401
+    _action_policy_example,
+    _action_policy_held_out_examples,
+    _action_policy_metrics,
+    _action_policy_target,
+    _action_policy_validation_examples,
+)
 from .model_config import CONFIG, HEADER_SIZE, MAGIC
 
 # Re-exports keep the historical `me` import surface stable after the module split.
 from .model_engine import AIEngine  # noqa: F401
+from .model_evaluation import (  # noqa: F401
+    _network_from_model,
+    evaluate_action_model,
+    evaluate_action_scenarios,
+    evaluate_task_outcomes,
+)
 from .model_formats import (
     decode_model_from_storage,
     deserialize_model,
@@ -45,6 +58,7 @@ from .model_io import (  # noqa: F401
 from .model_memory import MemoryStore, evaluate_memory_retrieval
 from .model_merge import merge_models  # noqa: F401
 from .model_network import TinyNetwork, softmax
+from .model_pixel import _pixel_training_example, _pixel_validation_metrics  # noqa: F401
 from .model_providers import (
     BiocomputationProvider,
     BiocomputationProviderError,
@@ -57,16 +71,6 @@ from .model_providers import (
 from .model_rules import BehaviorEngine, RuleEngine, _js_number
 from .model_state import *  # noqa: F401,F403
 from .model_training import *  # noqa: F401,F403
-from .model_training import (  # noqa: F401
-    _action_policy_example,
-    _action_policy_held_out_examples,
-    _action_policy_metrics,
-    _action_policy_target,
-    _action_policy_validation_examples,
-    _network_from_model,
-    _pixel_training_example,
-    _pixel_validation_metrics,
-)
 from .model_utils import Random, clamp, now, random_float, random_int, uuid_bytes
 
 if __name__ == "__main__":
@@ -191,8 +195,9 @@ if __name__ == "__main__":
         print(f"Pixel control model trained: {output_path}")
         print(f"GGUF model file created: {gguf_output_path}")
     else:
+        output_path = arguments.output or output_path
         model = create_model_file(output_path, arguments.seed)
         print(f"Model file created: {output_path}")
-        gguf_output_path = "noe-model.F32.gguf"
+        gguf_output_path = os.path.splitext(output_path)[0] + ".F32.gguf"
         create_gguf_model_file(gguf_output_path, model)
         print(f"GGUF model file created: {gguf_output_path}")

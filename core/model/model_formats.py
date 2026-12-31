@@ -303,6 +303,14 @@ def deserialize_model(buffer):
         input_size = shape["inputSize"]
         hidden_size = shape["hiddenSize"]
         output_size = shape["outputSize"]
+        fields = {
+            key: metadata[key]
+            for key in ("version", "createdAt", "updatedAt", "randomSeed", "memory", "rules", "behavior", "state", "goals")
+        }
+        # bytearray(16) would silently produce 16 zero bytes.
+        if not isinstance(metadata["id"], list):
+            raise ValueError("Model id must be a list.")
+        model_id = bytearray(metadata["id"])
     except (UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError, ValueError) as error:
         raise ValueError("Invalid DODL model metadata.") from error
     if any(
@@ -328,11 +336,8 @@ def deserialize_model(buffer):
         arrays.append(values)
         offset += length * 4
     model = {
-        "version": metadata["version"],
-        "id": bytearray(metadata["id"]),
-        "createdAt": metadata["createdAt"],
-        "updatedAt": metadata["updatedAt"],
-        "randomSeed": metadata["randomSeed"],
+        **fields,
+        "id": model_id,
         "network": {
             "inputSize": input_size,
             "hiddenSize": hidden_size,
@@ -345,11 +350,6 @@ def deserialize_model(buffer):
             "trainingMethod": metadata.get("trainingMethod", "unspecified"),
             "featureSchema": metadata.get("featureSchema", "unspecified"),
         },
-        "memory": metadata["memory"],
-        "rules": metadata["rules"],
-        "behavior": metadata["behavior"],
-        "state": metadata["state"],
-        "goals": metadata["goals"],
     }
     validate_model(model)
     return model

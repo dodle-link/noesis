@@ -4,14 +4,15 @@
 import contextlib
 import os
 import secrets
-import tempfile
+import stat
 from array import array
 from typing import cast
 
 from .model_config import CONFIG, MAGIC
-from .model_formats import deserialize_model, serialize_gguf_model, serialize_model
+from .model_formats import deserialize_model, serialize_gguf_model, serialize_model, validate_model
 from .model_network import TinyNetwork
 from .model_state import (
+    ACTION_LABELS,
     create_initial_behavior,
     create_initial_goals,
     create_initial_rules,
@@ -131,8 +132,14 @@ def load_model_file(path: str | os.PathLike[str]) -> Model:
     if os.path.splitext(path)[1].lower() != ".onnx":
         raise ValueError("Unsupported model file format.")
     network = _load_onnx_network(path)
+    # ONNX carries no training metadata, so only an action-policy shape is trusted as one.
+    is_policy = network["inputSize"] == CONFIG["INPUT_SIZE"] and network["outputSize"] == len(ACTION_LABELS)
+    network["policyTrained"] = is_policy
+    network["trainingMethod"] = "onnx-import"
+    network["featureSchema"] = "action-state-text-v1" if is_policy else "unspecified"
     model = create_model()
     model["network"] = network
+    validate_model(model)
     return model
 
 
@@ -142,11 +149,12 @@ def _write_model_artifacts(artifacts):
         for path, data in artifacts:
             path = os.fsdecode(os.fspath(path))
             directory = os.path.dirname(os.path.abspath(path))
-            prefix = f".{os.path.basename(path)}."
-            with tempfile.NamedTemporaryFile(
-                mode="wb", dir=directory, prefix=prefix, suffix=".tmp", delete=False
-            ) as temporary_file:
-                staged.append((temporary_file.name, path))
+            temporary_path = os.path.join(directory, f".{os.path.basename(path)}.{secrets.token_hex(8)}.tmp")
+            # Unlike tempfile (always 0600), open() honors the umask.
+            with open(temporary_path, "xb") as temporary_file:
+                staged.append((temporary_path, path))
+                with contextlib.suppress(FileNotFoundError):
+                    os.chmod(temporary_path, stat.S_IMODE(os.stat(path).st_mode))
                 temporary_file.write(data)
         for temporary_path, path in staged:
             os.replace(temporary_path, path)

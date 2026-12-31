@@ -54,7 +54,7 @@ Load `my-model.dodl` later to resume. Using a new filename leaves the bundled mo
 python3 me.py
 ```
 
-> **Warning:** This overwrites `noe-model.dodl` and `noe-model.F32.gguf` in the current directory. Run it elsewhere to keep the bundled files.
+> **Warning:** This overwrites `noe-model.dodl` and `noe-model.F32.gguf` in the current directory. Pass `--output my-model.dodl` to keep the bundled files.
 
 ## How it works
 
@@ -170,7 +170,10 @@ This overwrites `noe-pixel-model.dodl` and `noe-pixel-model.F32.gguf`; `noe-mode
 | --- | --- |
 | `me.py` | CLI entry point; re-exports the public import surface |
 | `model_engine.py` | The `AIEngine` agent |
-| `model_training.py` | Training and evaluation |
+| `model_training.py` | Training |
+| `model_evaluation.py` | Model, scenario, and outcome evaluation |
+| `model_action.py` | Action-policy examples and metrics |
+| `model_pixel.py` | Pixel examples and metrics |
 | `model_state.py` | Initial state, goals, rules, and per-action effects (`ACTION_EFFECTS`) |
 | `model_io.py` | Model creation, DODL and ONNX loading, atomic writes |
 | `model_merge.py` | `merge_models` |
